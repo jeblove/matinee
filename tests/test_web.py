@@ -1456,5 +1456,13 @@ class InviteCodeTest(unittest.TestCase):
         self.assertIn("已恢复", out)
 
 
+class MaoyanCitiesTest(unittest.TestCase):
+    def test_builtin_cities(self):
+        from cinema_watcher.web.config import MAOYAN_CITIES
+        self.assertEqual(MAOYAN_CITIES["广州"], 20)
+        self.assertEqual(MAOYAN_CITIES["东莞"], 91)
+        self.assertEqual(len(MAOYAN_CITIES), 17)
+
+
 if __name__ == "__main__":
     unittest.main()
