@@ -15,7 +15,7 @@ filmIdAlt 传空字符串返回该影院当天全部影片场次——这是盯�
 再由核心按片名过滤。可在 provider_options 里填 film_id_alt 窄化查询。
 
 响应信封 {"status":"S","msg":"","count":N,"data":[...]}；
-未放票日 data=[]、count=0（实测 2026-12-21 示例店店即如此）。
+未放票日 data=[]、count=0（实测 2026-12-21 示例店即如此）。
 
 影院代号：配置用 cinemaId（如示例激光IMAX店为 1001，排片页 URL
 schedule.html?cinemaId=1001）。接口里另有 cinemaOuterId（如 "9001"）、

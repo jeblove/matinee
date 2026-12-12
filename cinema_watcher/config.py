@@ -28,7 +28,7 @@ class MovieFilter:
 class Source:
     """一个数据源：某条线（官网/猫眼/…）上的某家影院。
 
-    同一 watch 可配多个 source 并行盯（双重保险），如金逸示例店店
+    同一 watch 可配多个 source 并行盯（双重保险），如金逸示例店
     同时走 jycinema 官网（1001）与 maoyan 猫眼（20001）。
     label 是通知里显示的来源名，如「金逸官网」「猫眼」；留空则用
     provider 的 source_label / display_name。
