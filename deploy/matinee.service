@@ -1,0 +1,18 @@
+[Unit]
+Description=Cinema ticket watcher （Matinee）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 改成你部署的实际路径与用户
+User=cinema
+WorkingDirectory=/opt/matinee
+ExecStart=/usr/bin/python3 -m cinema_watcher -c config.json run
+Restart=on-failure
+RestartSec=30
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

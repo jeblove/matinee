@@ -1,0 +1,1153 @@
+"""订阅业务逻辑：创建（邀请码+限流）/ 邮箱验证 / 取消 / 合并盯盘。
+
+合并盯盘：相同数据源（provider+影院 id+选项）的活跃订阅共用一次
+fetch_showtimes 查询；各订阅再按自己的电影/日期/开场时间范围/
+版本/语言过滤（复用个人版 matching），双线订阅跨源合并去重
+（复用 merging）。座位区域只对将要通知的订阅做 enrichment，
+语义与个人版一致：只携带信息，绝不作过滤/触发条件。
+一次性：首次匹配到可购场次 -> 发通知邮件 -> 订阅 done 自动结束；
+邮件发送失败则保持 active，下一轮重试。
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import json
+import logging
+import re
+import secrets
+import sqlite3
+import threading
+from datetime import date, datetime, time, timedelta
+from typing import Any, Callable
+
+from ..config import MovieFilter, Source, Watch
+from ..http_client import HttpClient
+from ..matching import showtime_matches
+from ..merging import merge_showtimes
+from ..models import Showtime, ShowtimeStatus
+from ..providers import get_provider
+from ..seat_zone import parse_seat_zone, summarize_zone
+from .config import WebConfig
+from .mailer import Mailer, MailError
+from .store import InviteCode, Subscription, SubscriptionStore
+
+log = logging.getLogger(__name__)
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+class WebError(ValueError):
+    """面向用户的错误，带 HTTP 状态码。"""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _split_keywords(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [k for k in re.split(r"[\s,，、/]+", str(value or "")) if k]
+
+
+class SubscriptionService:
+    def __init__(self, config: WebConfig, store: SubscriptionStore,
+                 mailer: Mailer,
+                 provider_factory: Callable[[str], Any] | None = None,
+                 now_fn: Callable[[], datetime] | None = None):
+        self.config = config
+        self.store = store
+        self.mailer = mailer
+        self.tz = config.tz
+        self._now_fn = now_fn or (lambda: datetime.now(self.tz))
+        self._provider_factory = provider_factory
+        self._providers: dict[str, Any] = {}
+        self._http = HttpClient(timeout=config.http_timeout_seconds,
+                                user_agent=config.user_agent)
+        # 即时检查线程与轮询可能同时命中同一订阅：发通知+标 done
+        # 在锁内做并复查状态，防重复发信
+        self._notify_lock = threading.Lock()
+        self._immediate_threads: list[threading.Thread] = []
+
+    def now(self) -> datetime:
+        return self._now_fn()
+
+    def _provider(self, name: str):
+        if name not in self._providers:
+            if self._provider_factory is not None:
+                self._providers[name] = self._provider_factory(name)
+            else:
+                self._providers[name] = get_provider(
+                    name, self._http, self.tz, self.config.plugin_dirs)
+        return self._providers[name]
+
+    # ---- 影院搜索（猫眼）----
+    def search_cinemas(self, invite_code: str, city_id: Any,
+                       keyword: str) -> list[dict]:
+        self._check_invite(invite_code)
+        keyword = (keyword or "").strip()
+        if len(keyword) < 2:
+            raise WebError("影院关键词至少 2 个字")
+        try:
+            city_id = int(city_id)
+        except (TypeError, ValueError):
+            raise WebError("请选择城市（或填猫眼城市 id）") from None
+        provider = self._provider("maoyan")
+        search = getattr(provider, "search_cinemas", None)
+        if search is None:
+            raise WebError("猫眼 provider 不支持搜索", 500)
+        try:
+            results = search(keyword, city_id)
+        except Exception as e:  # noqa: BLE001
+            raise WebError(f"影院搜索失败: {e}", 502) from e
+        return [{"id": str(r.get("id")), "name": r.get("nm") or "",
+                 "addr": r.get("addr") or ""}
+                for r in results[:20] if r.get("id")]
+
+    # ---- 电影搜索（猫眼，只含热映/预售/即将上映）----
+    def search_movies(self, invite_code: str, keyword: str,
+                      city_id: Any) -> list[dict]:
+        self._check_invite(invite_code)
+        keyword = (keyword or "").strip()
+        if len(keyword) < 2:
+            raise WebError("电影关键词至少 2 个字")
+        try:
+            city_id = int(city_id)
+        except (TypeError, ValueError):
+            city_id = 20  # 电影搜索对城市不敏感，缺省广州
+        provider = self._provider("maoyan")
+        search = getattr(provider, "search_movies", None)
+        if search is None:
+            raise WebError("猫眼 provider 不支持电影搜索", 500)
+        try:
+            results = search(keyword, city_id)
+        except Exception as e:  # noqa: BLE001
+            raise WebError(f"电影搜索失败: {e}", 502) from e
+        return results[:20]
+
+    # ---- 真实排片选项（版本/语言下拉限定为该影院真实值）----
+    def cinema_options(self, invite_code: str, preset_cinema: str,
+                       cinema_id: Any, movie_title: str,
+                       date_str: str = "") -> dict:
+        """某影院某片真实排片的版本/语言可选值（日期可选）。
+
+        预置影院从 preset_cinemas 按 name 找 provider=maoyan 的
+        cinema.id；自搜影院用传入的猫眼 cinema_id。返回 scope 区分
+        来源："date" 目标日真实排片 / "cinema" 同影院其他已放票
+        日期聚合（目标日未放票或未选日期）/ "none" 该影院暂无该片
+        任何排片。has_showtimes 为 scope != "none"。earliest_date
+        为该影院该片最早场次日期（无排片为空），供前端算日期下限
+        （提前点映可早于上映日）。
+        """
+        self._check_invite(invite_code)
+        movie_title = (movie_title or "").strip()
+        if not movie_title:
+            raise WebError("请先选择电影")
+        date_str = (date_str or "").strip()
+        if date_str:
+            try:
+                datetime.strptime(date_str, "%Y-%m-%d")
+            except ValueError:
+                raise WebError("日期格式应为 YYYY-MM-DD") from None
+        maoyan_id = self._resolve_maoyan_cinema_id(
+            (preset_cinema or "").strip(), cinema_id)
+        empty = {"versions": [], "languages": [], "halls": [],
+                 "has_showtimes": False, "scope": "none",
+                 "earliest_date": ""}
+        if maoyan_id is None:
+            # 预置影院没有猫眼线，拿不到真实排片，前端按 scope=none 降级
+            return empty
+        provider = self._provider("maoyan")
+        fetch = getattr(provider, "fetch_movie_options", None)
+        if fetch is None:
+            raise WebError("猫眼 provider 不支持排片选项查询", 500)
+        try:
+            options = fetch(maoyan_id, movie_title, date_str) or {}
+        except Exception as e:  # noqa: BLE001
+            raise WebError(f"排片查询失败: {e}", 502) from e
+        versions = [str(v) for v in options.get("versions") or [] if v]
+        languages = [str(v) for v in options.get("languages") or [] if v]
+        halls = [str(v) for v in options.get("halls") or [] if v]
+        scope = options.get("scope")
+        if scope not in ("date", "cinema", "none"):
+            # 兼容不返回 scope 的旧 provider 实现
+            count = options.get("showtime_count")
+            has = bool(count) if count is not None else bool(
+                versions or languages or halls)
+            scope = ("date" if date_str else "cinema") if has else "none"
+        earliest = self._parse_date(options.get("earliest_date"))
+        return {"versions": versions, "languages": languages,
+                "halls": halls, "has_showtimes": scope != "none",
+                "scope": scope,
+                "earliest_date": earliest.isoformat() if earliest else ""}
+
+    @staticmethod
+    def _parse_date(value: Any) -> date | None:
+        try:
+            return datetime.strptime(
+                str(value or "").strip()[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+    def _resolve_maoyan_cinema_id(self, preset_name: str,
+                                  cinema_id: Any) -> str | None:
+        """解析猫眼影院 id；预置无猫眼线返回 None（无真实数据）。"""
+        if preset_name:
+            for preset in self.config.preset_cinemas:
+                if preset.get("name") == preset_name:
+                    for src in preset.get("sources") or []:
+                        if src.get("provider") == "maoyan":
+                            cid = str((src.get("cinema") or {})
+                                      .get("id") or "").strip()
+                            if cid.isdigit():
+                                return cid
+                            raise WebError("预置影院的猫眼 id 不合法", 500)
+                    return None
+            raise WebError("预置影院不存在，请重新选择")
+        cid = str(cinema_id or "").strip()
+        if not cid.isdigit():
+            raise WebError("请先搜索并选择影院")
+        return cid
+
+    def _validate_movie_title(self, movie_title: str,
+                              form: dict) -> dict | None:
+        """片名必须是热映/预售/即将上映的真实电影，防填错/填不存在的。
+
+        用猫眼电影搜索按片名查，存在同名（精确匹配）才放行，并返回
+        命中的电影 dict（供日期下限校验复用 release_date）；
+        搜索接口本身失败（网络异常、provider 不支持等）则 fail-open
+        放行并记日志、返回 None，避免数据源抖动导致用户订不了。
+        """
+        try:
+            city_id = int(form.get("city_id") or 20)
+        except (TypeError, ValueError):
+            city_id = 20
+        try:
+            provider = self._provider("maoyan")
+            search = getattr(provider, "search_movies", None)
+            if search is None:
+                log.warning("maoyan provider 无 search_movies，"
+                            "跳过片名校验: %s", movie_title)
+                return None
+            results = search(movie_title, city_id)
+        except Exception as e:  # noqa: BLE001 - 校验失败不阻断订阅
+            log.warning("片名校验搜索失败，放行订阅 %r: %s",
+                        movie_title, e)
+            return None
+        for result in results or []:
+            if (result.get("name") or "").strip() == movie_title:
+                return result
+        raise WebError(
+            "没找到这部正在热映/即将上映的电影，"
+            "请从下拉列表里选择")
+
+    def _validate_movie_date(self, movie_title: str, form: dict,
+                             target_date: date,
+                             matched: dict | None) -> None:
+        """目标日期不得早于上映日，除非该影院已有更早点映排片。
+
+        min_date 口径与前端一致：max(今天, min(release_date,
+        该影院该片最早排片日))；今天/最远的校验在调用方已做。
+        release_date 缺失或查询异常时 fail-open 不阻断。
+        """
+        release = self._parse_date(
+            (matched or {}).get("release_date"))
+        if release is None or target_date >= release:
+            return
+        earliest: date | None = None
+        try:
+            maoyan_id = self._resolve_maoyan_cinema_id(
+                str(form.get("preset_cinema", "")).strip(),
+                form.get("cinema_id"))
+            if maoyan_id is not None:
+                provider = self._provider("maoyan")
+                fetch = getattr(provider, "fetch_movie_options", None)
+                if fetch is None:
+                    log.warning("maoyan provider 无 fetch_movie_options，"
+                                "跳过点映日期校验: %s", movie_title)
+                    return
+                options = fetch(
+                    maoyan_id, movie_title,
+                    target_date.isoformat()) or {}
+                earliest = self._parse_date(
+                    options.get("earliest_date"))
+        except WebError:
+            raise
+        except Exception as e:  # noqa: BLE001 - 校验失败不阻断订阅
+            log.warning("点映日期校验查询失败，放行订阅 %r: %s",
+                        movie_title, e)
+            return
+        if earliest is not None and target_date >= earliest:
+            return  # 提前点映已能买票，放行
+        if earliest is not None and earliest < release:
+            raise WebError(
+                f"《{movie_title}》{release.month}月{release.day}日才上映，"
+                f"该影院最早点映为{earliest.month}月{earliest.day}日，"
+                "请选择该日及之后的日期")
+        raise WebError(
+            f"《{movie_title}》{release.month}月{release.day}日才上映"
+            "（该影院暂无更早点映排片），"
+            "请选择上映日及之后的日期")
+
+    def _invite_kind(self, code: str) -> str | None:
+        """邀请码来源："db"（一人一码）/ "config"（主码）/ None 无效。
+
+        先查 DB（未吊销、未过期、未达上限才算有效），再查 config
+        主码（不限量，兼容旧部署）。无效不区分原因，防枚举。
+        """
+        code = (code or "").strip()
+        if not code:
+            return None
+        invite = self.store.get_invite(code)
+        if invite is not None and invite.is_valid(self.now()):
+            return "db"
+        if any(hmac.compare_digest(code, c)
+               for c in self.config.invite_codes):
+            return "config"
+        return None
+
+    def _check_invite(self, code: str) -> str:
+        kind = self._invite_kind(code)
+        if kind is None:
+            raise WebError("邀请码不正确", 403)
+        return kind
+
+    # ---- 算术验证码（提交/查询订阅时，答案只存哈希、一次性）----
+    CAPTCHA_TTL_MINUTES = 10
+    CAPTCHA_PER_IP_PER_HOUR = 60
+
+    @staticmethod
+    def _captcha_hash(captcha_id: str, answer: str) -> str:
+        return hashlib.sha256(
+            f"{captcha_id}:{answer.strip()}".encode("utf-8")).hexdigest()
+
+    def new_captcha(self, ip: str = "") -> dict:
+        """生成一道算术题；关闭验证码时返回 enabled=False。"""
+        if not self.config.captcha_enabled:
+            return {"enabled": False}
+        now = self.now()
+        if ip and self.store.count_recent_captchas(
+                ip, now - timedelta(hours=1)) \
+                >= self.CAPTCHA_PER_IP_PER_HOUR:
+            raise WebError("请求太频繁，请稍后再试", 429)
+        op = secrets.choice(["+", "-", "×"])
+        if op == "×":
+            a, b = secrets.randbelow(8) + 2, secrets.randbelow(8) + 2
+            answer = a * b
+        elif op == "-":
+            a, b = secrets.randbelow(15) + 5, secrets.randbelow(9) + 1
+            if b > a:
+                a, b = b, a
+            answer = a - b
+        else:
+            a, b = secrets.randbelow(15) + 2, secrets.randbelow(15) + 2
+            answer = a + b
+        captcha_id = secrets.token_urlsafe(18)
+        self.store.create_captcha(
+            captcha_id, self._captcha_hash(captcha_id, str(answer)), ip,
+            now, now + timedelta(minutes=self.CAPTCHA_TTL_MINUTES))
+        return {"enabled": True, "id": captcha_id,
+                "question": f"{a} {op} {b} = ?"}
+
+    def _check_captcha(self, form: dict) -> None:
+        if not self.config.captcha_enabled:
+            return
+        captcha_id = str(form.get("captcha_id", "")).strip()
+        answer = str(form.get("captcha_answer", "")).strip()
+        # 兼容全角数字输入
+        answer = answer.translate(str.maketrans("０１２３４５６７８９",
+                                                "0123456789"))
+        if not captcha_id or not answer or not self.store.consume_captcha(
+                captcha_id, self._captcha_hash(captcha_id, answer),
+                self.now()):
+            raise WebError("验证码不正确或已过期，请刷新验证码后重试")
+
+    # ---- 订阅内容校验（新建/修改共用；不含邀请码/邮箱/限流）----
+    def _validate_subscription_form(self, form: dict,
+                                    keep: Subscription | None = None
+                                    ) -> dict:
+        """校验影院/电影/日期范围/时间/版本/语言/座位区域。
+
+        keep 不为空（修改订阅）且表单没给新影院时沿用原影院。
+        日期：date_from（兼容旧字段 date）必填，date_to 可空=单日；
+        上映日/点映下限对开始日期生效。
+        """
+        now = self.now()
+        if keep is not None and not str(
+                form.get("preset_cinema", "")).strip() \
+                and not str(form.get("cinema_id", "")).strip():
+            cinema_name, sources = keep.cinema_name, keep.sources
+        else:
+            cinema_name, sources = self._resolve_cinema(form)
+
+        movie_title = str(form.get("movie_title", "")).strip()
+        if not movie_title or len(movie_title) > 100:
+            raise WebError("请填写电影名（100 字以内）")
+        matched_movie = self._validate_movie_title(movie_title, form)
+
+        date_from_str = str(form.get("date_from")
+                            or form.get("date") or "").strip()
+        date_to_str = str(form.get("date_to") or "").strip() \
+            or date_from_str
+        try:
+            date_from = datetime.strptime(
+                date_from_str, "%Y-%m-%d").date()
+            date_to = datetime.strptime(date_to_str, "%Y-%m-%d").date()
+        except ValueError:
+            raise WebError("日期格式应为 YYYY-MM-DD") from None
+        if date_to < date_from:
+            raise WebError("日期范围：结束日期不能早于开始日期")
+        span = (date_to - date_from).days + 1
+        if span > self.config.max_date_range_days:
+            raise WebError(
+                f"日期范围最多 {self.config.max_date_range_days} 天"
+                f"（当前 {span} 天），请缩小范围")
+        today = now.date()
+        if date_from < today:
+            raise WebError("目标日期已过去")
+        if date_to > today + timedelta(days=self.config.max_days_ahead):
+            raise WebError(
+                f"目标日期太远（最多提前 {self.config.max_days_ahead} 天）")
+        self._validate_movie_date(
+            movie_title, form, date_from, matched_movie)
+
+        time_from = str(form.get("time_from", "")).strip()
+        time_to = str(form.get("time_to", "")).strip()
+        for label, value in (("开始时间", time_from), ("结束时间", time_to)):
+            if value and not _TIME_RE.match(value):
+                raise WebError(f"{label}格式应为 HH:MM")
+        if time_from and time_to and time_from > time_to:
+            raise WebError("开场时间范围：开始不能晚于结束")
+
+        seat_zone = str(form.get("seat_zone", "")).strip()
+        if seat_zone:
+            try:
+                parse_seat_zone(seat_zone, where="seat_zone")
+            except ValueError as e:
+                raise WebError(str(e)) from e
+
+        return {
+            "cinema_name": cinema_name, "sources": sources,
+            "movie_title": movie_title,
+            "date_from": date_from_str, "date_to": date_to_str,
+            "time_from": time_from, "time_to": time_to,
+            "version_keywords": _split_keywords(
+                form.get("version_keywords")),
+            "language_keywords": _split_keywords(
+                form.get("language_keywords")),
+            "seat_zone": seat_zone,
+        }
+
+    # ---- 创建订阅 ----
+    def create_subscription(self, form: dict, ip: str = "") -> Subscription:
+        invite_code = str(form.get("invite_code", "")).strip()
+        invite_kind = self._check_invite(invite_code)
+        # 验证码先于限流计数校验：答错不消耗提交额度、不留订阅
+        self._check_captcha(form)
+        now = self.now()
+
+        email = str(form.get("email", "")).strip().lower()
+        if not _EMAIL_RE.match(email) or len(email) > 254:
+            raise WebError("邮箱格式不正确")
+
+        # 限流：IP / 邮箱提交频率 + 每邮箱未结束订阅上限
+        since = now - timedelta(hours=1)
+        if ip and self.store.count_recent(ip=ip, since=since) \
+                >= self.config.submit_per_ip_per_hour:
+            raise WebError("提交太频繁，请稍后再试", 429)
+        if self.store.count_recent(email=email, since=since) \
+                >= self.config.submit_per_email_per_hour:
+            raise WebError("该邮箱提交太频繁，请稍后再试", 429)
+        if self.store.count_open_for_email(email) \
+                >= self.config.max_active_per_email:
+            raise WebError(
+                f"该邮箱已有 {self.config.max_active_per_email} 个"
+                "未结束的订阅，先取消旧的再订", 429)
+
+        fields = self._validate_subscription_form(form)
+        # 用量计数：校验全过、即将落库时原子占用一次（并发不超扣）；
+        # 占用失败说明码刚被吊销/用完，与无效码同一提示。查询链接
+        # 申请不计数，config 主码不限量不计数。
+        if invite_kind == "db" and not self.store.try_consume_invite(
+                invite_code, now):
+            raise WebError("邀请码不正确", 403)
+        sub = Subscription(email=email, date=fields["date_from"],
+                           ip=ip, **fields)
+        verify_token = secrets.token_urlsafe(32)
+        cancel_token = secrets.token_urlsafe(32)
+        self.store.create(sub, verify_token, cancel_token, now)
+        try:
+            self.mailer.send(
+                email,
+                f"【Matinee】请确认您的订阅：《{sub.movie_title}》"
+                f"{sub.date_label} · {sub.cinema_name}",
+                self._verify_body(sub, verify_token, cancel_token))
+        except MailError as e:
+            self.store.delete(sub.id)
+            if invite_kind == "db":
+                self.store.release_invite(invite_code)
+            raise WebError(f"验证邮件发送失败，请稍后再试（{e}）", 502) from e
+        log.info("新订阅 pending id=%s email=%s %s",
+                 sub.id[:8], email, sub.describe())
+        return sub
+
+    def _resolve_cinema(self, form: dict) -> tuple[str, list[dict]]:
+        """预置影院（可双线）或猫眼搜索选中的影院，二选一。"""
+        preset_name = str(form.get("preset_cinema", "")).strip()
+        if preset_name:
+            for preset in self.config.preset_cinemas:
+                if preset.get("name") == preset_name:
+                    sources = [{
+                        "provider": src["provider"],
+                        "label": src.get("label", ""),
+                        "cinema_id": str(src["cinema"]["id"]),
+                        "cinema_name": src["cinema"].get("name", ""),
+                        "provider_options": dict(
+                            src.get("provider_options") or {}),
+                    } for src in preset["sources"]]
+                    return preset_name, sources
+            raise WebError("预置影院不存在，请重新选择")
+        cinema_id = str(form.get("cinema_id", "")).strip()
+        cinema_name = str(form.get("cinema_name", "")).strip()
+        if not cinema_id.isdigit() or not cinema_name:
+            raise WebError("请先搜索并选择影院")
+        return cinema_name, [{
+            "provider": "maoyan", "label": "猫眼",
+            "cinema_id": cinema_id, "cinema_name": cinema_name,
+            "provider_options": {},
+        }]
+
+    # ---- 验证 / 取消 ----
+    def verify(self, token: str) -> Subscription:
+        sub = self.store.by_token("verify", token)
+        if sub is None:
+            raise WebError("验证链接无效或已过期，请重新订阅", 404)
+        if sub.status == "active":
+            return sub
+        if sub.status != "pending":
+            raise WebError(f"该订阅状态为{self._status_cn(sub.status)}，"
+                           "验证链接不再有效", 410)
+        created = datetime.fromisoformat(sub.created_at)
+        if self.now() - created > timedelta(
+                hours=self.config.verify_ttl_hours):
+            self.store.delete(sub.id)
+            raise WebError("验证链接已过期，请重新订阅", 410)
+        self.store.update(sub.id, status="active",
+                          verified_at=self.now().isoformat())
+        sub.status = "active"
+        log.info("订阅已激活 id=%s %s", sub.id[:8], sub.describe())
+        # 已开售即时反馈：异步立刻查一次，不阻塞激活页面；
+        # 检查失败不影响激活，后续轮询照常
+        self._spawn_immediate_check(sub.id)
+        return sub
+
+    def _spawn_immediate_check(self, sub_id: str) -> None:
+        if not self.config.immediate_check_on_verify:
+            return
+        thread = threading.Thread(
+            target=self._immediate_check_quietly, args=(sub_id,),
+            daemon=True, name=f"immediate-check-{sub_id[:8]}")
+        self._immediate_threads.append(thread)
+        thread.start()
+
+    def _immediate_check_quietly(self, sub_id: str) -> None:
+        try:
+            self.check_subscription_now(sub_id)
+        except Exception:  # noqa: BLE001 - 即时检查失败等轮询兜底
+            log.exception("激活后即时检查失败 id=%s，等轮询兜底",
+                          sub_id[:8])
+
+    def check_subscription_now(self, sub_id: str) -> bool:
+        """立刻查一条活跃订阅：已有匹配场次在售就发通知并结束。
+
+        返回是否已通知。订阅不存在/非 active 直接返回 False。
+        """
+        sub = self.store.get(sub_id)
+        if sub is None or sub.status != "active":
+            return False
+        fetched: dict[str, list[Showtime] | None] = {}
+        for src in sub.sources:
+            fetched[self._source_key(src)] = self._fetch_source(
+                src, [sub])
+        matched = self._match_for_sub(sub, fetched)
+        if not matched:
+            return False
+        if sub.seat_zone:
+            self._enrich_seat_zone(sub, matched)
+        return self._try_notify(sub, matched, self.now()) == "notified"
+
+    def cancel(self, token: str) -> Subscription:
+        sub = self.store.by_token("cancel", token)
+        if sub is None:
+            raise WebError("取消链接无效", 404)
+        if sub.status in ("pending", "active"):
+            self.store.update(sub.id, status="cancelled")
+            sub.status = "cancelled"
+            log.info("订阅已取消 id=%s %s", sub.id[:8], sub.describe())
+        return sub
+
+    @staticmethod
+    def _status_cn(status: str) -> str:
+        return {"pending": "待验证", "active": "监测中",
+                "done": "已通知", "cancelled": "已取消",
+                "expired": "已过期"}.get(status, status)
+
+    # ---- 查询我的订阅（邮箱验证链接）----
+    QUERY_TOKEN_TTL_MINUTES = 30
+
+    def request_query_link(self, invite_code: str, email: str,
+                           ip: str = "", captcha_id: str = "",
+                           captcha_answer: str = "") -> None:
+        """申请查询链接：发邮件到该邮箱，链接 30 分钟有效。
+
+        无论该邮箱是否有订阅都发同一封邮件、调用方返回同一提示，
+        不泄露邮箱是否存在订阅（无订阅时点开链接看到空列表）。
+        限流复用订阅提交的 per-IP/per-email 阈值，防刷邮件。
+        """
+        self._check_invite(invite_code)
+        self._check_captcha({"captcha_id": captcha_id,
+                             "captcha_answer": captcha_answer})
+        email = (email or "").strip().lower()
+        if not _EMAIL_RE.match(email) or len(email) > 254:
+            raise WebError("邮箱格式不正确")
+        now = self.now()
+        since = now - timedelta(hours=1)
+        if ip and self.store.count_recent_query(ip=ip, since=since) \
+                >= self.config.submit_per_ip_per_hour:
+            raise WebError("提交太频繁，请稍后再试", 429)
+        if self.store.count_recent_query(email=email, since=since) \
+                >= self.config.submit_per_email_per_hour:
+            raise WebError("该邮箱提交太频繁，请稍后再试", 429)
+        token = secrets.token_urlsafe(32)
+        self.store.create_query_token(
+            email, token, ip, now,
+            now + timedelta(minutes=self.QUERY_TOKEN_TTL_MINUTES))
+        try:
+            self.mailer.send(
+                email, "【Matinee】您的订阅查询链接",
+                self._query_link_body(token))
+        except MailError as e:
+            raise WebError(f"查询邮件发送失败，请稍后再试（{e}）",
+                           502) from e
+        log.info("查询链接已发送 email=%s", email)
+
+    def _query_link_body(self, token: str) -> str:
+        base = self.config.public_base_url
+        return (
+            "您好，您申请了查询 Matinee 订阅记录。\n\n"
+            "请点击下方链接查看该邮箱的全部订阅"
+            f"（链接 {self.QUERY_TOKEN_TTL_MINUTES} 分钟内有效，"
+            "可多次打开；再次申请查询链接后，本链接将失效）：\n"
+            f"{base}/my?token={token}\n\n"
+            "如非您本人操作，忽略本邮件即可，您的订阅不受影响。\n\n"
+            "Matinee\n")
+
+    def _email_for_query_token(self, token: str) -> str:
+        email = self.store.email_for_query_token(token, self.now())
+        if email is None:
+            raise WebError(
+                "查询链接无效或已过期，请回到订阅页重新申请", 410)
+        return email
+
+    def list_my_subscriptions(
+            self, token: str) -> tuple[str, list[Subscription]]:
+        """查询链接 -> (邮箱, 该邮箱全部订阅，创建时间倒序)。"""
+        email = self._email_for_query_token(token)
+        return email, self.store.list_for_email(email)
+
+    def cancel_my_subscription(self, token: str,
+                               sub_id: str) -> Subscription:
+        """从查询页取消一条订阅；必须属于 token 对应邮箱。"""
+        email = self._email_for_query_token(token)
+        sub = self.store.get((sub_id or "").strip())
+        if sub is None or sub.email != email:
+            # 不区分「不存在」与「不是你的」，防探测他人订阅 id
+            raise WebError("订阅不存在", 404)
+        if sub.status in ("pending", "active"):
+            self.store.update(sub.id, status="cancelled")
+            sub.status = "cancelled"
+            log.info("订阅已取消（查询页） id=%s %s",
+                     sub.id[:8], sub.describe())
+        return sub
+
+    def get_my_subscription(self, token: str,
+                            sub_id: str) -> Subscription:
+        """查询页取一条自己的订阅（修改表单预填用）。"""
+        email = self._email_for_query_token(token)
+        sub = self.store.get((sub_id or "").strip())
+        if sub is None or sub.email != email:
+            raise WebError("订阅不存在", 404)
+        return sub
+
+    def update_my_subscription(self, token: str, sub_id: str,
+                               form: dict) -> Subscription:
+        """修改自己的订阅：邮箱/状态不变，不重发验证邮件。
+
+        校验与新建一致；pending 改完仍待验证，active 改完继续监测
+        并立刻查一次（改到已开售场次马上通知）。
+        """
+        sub = self.get_my_subscription(token, sub_id)
+        if sub.status not in ("pending", "active"):
+            raise WebError(
+                f"该订阅状态为{self._status_cn(sub.status)}，不能修改",
+                410)
+        fields = self._validate_subscription_form(form, keep=sub)
+        self.store.update_fields(sub.id, **fields)
+        updated = self.store.get(sub.id)
+        assert updated is not None
+        log.info("订阅已修改（查询页） id=%s %s",
+                 updated.id[:8], updated.describe())
+        if updated.status == "active":
+            self._spawn_immediate_check(updated.id)
+        return updated
+
+    def search_cinemas_for_query(self, token: str, city_id: Any,
+                                 keyword: str) -> list[dict]:
+        """修改订阅时搜影院：用查询 token 鉴权（无需邀请码）。"""
+        self._email_for_query_token(token)
+        keyword = (keyword or "").strip()
+        if len(keyword) < 2:
+            raise WebError("影院关键词至少 2 个字")
+        try:
+            city_id = int(city_id)
+        except (TypeError, ValueError):
+            raise WebError("请选择城市（或填猫眼城市 id）") from None
+        provider = self._provider("maoyan")
+        search = getattr(provider, "search_cinemas", None)
+        if search is None:
+            raise WebError("猫眼 provider 不支持搜索", 500)
+        try:
+            results = search(keyword, city_id)
+        except Exception as e:  # noqa: BLE001
+            raise WebError(f"影院搜索失败: {e}", 502) from e
+        return [{"id": str(r.get("id")), "name": r.get("nm") or "",
+                 "addr": r.get("addr") or ""}
+                for r in results[:20] if r.get("id")]
+
+    # ---- 管理统计 ----
+    @staticmethod
+    def mask_email(email: str) -> str:
+        local, _, domain = (email or "").partition("@")
+        if not domain:
+            return "***"
+        return f"{local[:1]}***@{domain}"
+
+    def _check_admin(self, token: str) -> None:
+        """admin 鉴权；未配置 admin_token 或 token 不对一律 404，
+        不暴露管理页是否存在。"""
+        expected = self.config.admin_token
+        if not expected or not token or not hmac.compare_digest(
+                token, expected):
+            raise WebError("not found", 404)
+
+    def admin_stats(self, token: str) -> dict:
+        """管理页数据（统计 + 邀请码列表）。"""
+        self._check_admin(token)
+        counts = self.store.count_by_status()
+        return {
+            "counts": counts,
+            "total": sum(counts.values()),
+            "recent_subscriptions": self.store.recent(20),
+            "recent_notifications": self.store.recent_notifications(20),
+            "source_health": self.store.list_source_health(),
+            "invite_codes": self.store.list_invites(),
+            "config_invite_codes": list(self.config.invite_codes),
+            "now": self.now(),
+        }
+
+    # ---- 邀请码管理（admin 页与 CLI 共用）----
+    _INVITE_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+    def create_invite_code(self, label: str = "",
+                           max_uses: int | None = None,
+                           days: int | None = None,
+                           code: str = "") -> InviteCode:
+        """新建一人一码：码自动生成 matinee- + 8 位小写字母数字。
+
+        max_uses/days 可空（不限次/不过期）；code 仅供测试或
+        管理员指定，正常走自动生成。不能与 config 主码重名，
+        否则吊销 DB 码后主码仍能放行、吊销失效。
+        """
+        label = (label or "").strip()
+        if len(label) > 100:
+            raise WebError("备注太长（100 字以内）")
+        for name, value in (("最大次数", max_uses), ("有效天数", days)):
+            if value is not None and (not isinstance(value, int)
+                                      or value <= 0):
+                raise WebError(f"{name}应为正整数，或留空表示不限")
+        now = self.now()
+        expires_at = (now + timedelta(days=days)).isoformat() \
+            if days else ""
+        for _ in range(10):
+            candidate = (code or "").strip() or "matinee-" + "".join(
+                secrets.choice(self._INVITE_ALPHABET) for _ in range(8))
+            if candidate in self.config.invite_codes:
+                raise WebError("该码与配置文件主码相同，不能创建")
+            try:
+                invite = self.store.create_invite(
+                    candidate, label, max_uses, expires_at, now)
+            except sqlite3.IntegrityError:
+                if code:
+                    raise WebError("该邀请码已存在") from None
+                continue  # 自动生成撞码，换一个重试
+            log.info("邀请码已创建 code=%s label=%s max_uses=%s days=%s",
+                     invite.code, label, max_uses, days)
+            return invite
+        raise WebError("邀请码生成失败，请重试", 500)
+
+    def set_invite_revoked(self, code: str, revoked: bool) -> InviteCode:
+        code = (code or "").strip()
+        if code in self.config.invite_codes:
+            raise WebError("配置文件主码不可吊销（改 web.json 移除）")
+        if not self.store.set_invite_revoked(code, revoked):
+            raise WebError("邀请码不存在", 404)
+        invite = self.store.get_invite(code)
+        assert invite is not None
+        log.info("邀请码%s code=%s", "已吊销" if revoked else "已恢复",
+                 code)
+        return invite
+
+    def admin_create_invite(self, token: str, label: str = "",
+                            max_uses: int | None = None,
+                            days: int | None = None) -> InviteCode:
+        self._check_admin(token)
+        return self.create_invite_code(label, max_uses, days)
+
+    def admin_set_invite_revoked(self, token: str, code: str,
+                                 revoked: bool) -> InviteCode:
+        self._check_admin(token)
+        return self.set_invite_revoked(code, revoked)
+
+    # ---- 邮件正文 ----
+    def _verify_body(self, sub: Subscription, verify_token: str,
+                     cancel_token: str) -> str:
+        base = self.config.public_base_url
+        return (
+            f"您好，感谢您订阅 Matinee 场次提醒：\n\n  {sub.describe()}\n\n"
+            f"请点击下方链接确认订阅，确认后我们将开始为您监测场次（链接 {self.config.verify_ttl_hours} "
+            f"小时内有效）：\n{base}/verify?token={verify_token}\n\n"
+            "场次开放购票后，我们会发送通知邮件至此邮箱，订阅随即自动结束"
+            "（一次性订阅）。\n"
+            f"如需取消订阅，可随时点击：{base}/cancel?token={cancel_token}\n\n"
+            "如非您本人订阅，忽略本邮件即可，订阅不会生效。\n\n"
+            "Matinee\n")
+
+    def _notify_body(self, sub: Subscription,
+                     showtimes: list[Showtime]) -> str:
+        lines = [f"您订阅的场次已开放购票：{sub.cinema_name}《{sub.movie_title}》"
+                 f"{sub.date_label} 以下场次可购：", ""]
+        ordered = sorted(showtimes, key=lambda x: x.start_time)
+        multi_day = len({s.start_time.date() for s in ordered}) > 1
+        current_day = None
+        for s in ordered:
+            if multi_day and s.start_time.date() != current_day:
+                current_day = s.start_time.date()
+                lines.append(f"【{current_day.isoformat()}】")
+            lines.append(f"- {s.describe()}")
+            if s.seat_zone_info:
+                lines.append(f"  {s.seat_zone_info}")
+            for src in (s.sources or []):
+                if src.get("booking_url"):
+                    lines.append(
+                        f"  购票（{src.get('label') or src.get('provider')}）："
+                        f"{src['booking_url']}")
+            if not s.sources and s.booking_url:
+                lines.append(f"  购票：{s.booking_url}")
+        lines += ["",
+                  "热门场次座位售出较快，建议尽快前往购票页选座。",
+                  "本次为一次性订阅，通知后已自动结束；"
+                  "如需监测其他场次，欢迎重新订阅。", "", "Matinee"]
+        return "\n".join(lines) + "\n"
+
+    # ---- 合并盯盘一轮 ----
+    def check_once(self) -> dict:
+        now = self.now()
+        cleaned = self.store.cleanup(now, self.config.verify_ttl_hours)
+        subs = self.store.active()
+        stats = {"active": len(subs), "sources_fetched": 0,
+                 "notified": 0, "mail_errors": 0, "source_errors": 0,
+                 **cleaned}
+        if not subs:
+            return stats
+
+        # 按数据源分组：同一数据源只查一次（日期范围取组内并集）
+        groups: dict[str, dict] = {}
+        for sub in subs:
+            for src in sub.sources:
+                key = self._source_key(src)
+                group = groups.setdefault(key, {"source": src, "subs": []})
+                group["subs"].append(sub)
+
+        fetched: dict[str, list[Showtime] | None] = {}
+        for key, group in groups.items():
+            fetched[key] = self._fetch_source(group["source"], group["subs"])
+            stats["sources_fetched"] += 1
+            if fetched[key] is None:
+                stats["source_errors"] += 1
+
+        for sub in subs:
+            matched = self._match_for_sub(sub, fetched)
+            if not matched:
+                continue
+            if sub.seat_zone:
+                self._enrich_seat_zone(sub, matched)
+            result = self._try_notify(sub, matched, now)
+            if result == "notified":
+                stats["notified"] += 1
+            elif result == "mail_error":
+                stats["mail_errors"] += 1
+        log.info("web 盯盘一轮: %s", stats)
+        return stats
+
+    def _try_notify(self, sub: Subscription,
+                    matched: list[Showtime], now: datetime) -> str:
+        """发通知邮件并结束订阅（一次性）。
+
+        返回 "notified" / "mail_error"（保持 active 下轮重试）/
+        "skipped"（已被即时检查/轮询另一方处理或已取消）。
+        锁内复查状态，防即时检查与轮询重复发信。
+        """
+        with self._notify_lock:
+            current = self.store.get(sub.id)
+            if current is None or current.status != "active":
+                return "skipped"
+            try:
+                self.mailer.send(
+                    sub.email,
+                    f"【Matinee】《{sub.movie_title}》已开放购票："
+                    f"{sub.date_label} · {sub.cinema_name}",
+                    self._notify_body(sub, matched))
+            except MailError as e:
+                self.store.log_notification(
+                    subscription_id=sub.id, email=sub.email,
+                    kind="notify", status="error", detail=str(e),
+                    now=now)
+                log.error("通知邮件失败，订阅保持 active 下轮重试 "
+                          "id=%s email=%s: %s", sub.id[:8], sub.email, e)
+                return "mail_error"
+            summary = "；".join(s.describe() for s in matched[:5])
+            self.store.update(sub.id, status="done",
+                              notified_at=now.isoformat(),
+                              notified_summary=summary)
+            self.store.log_notification(
+                subscription_id=sub.id, email=sub.email, kind="notify",
+                status="ok", detail=summary, now=now)
+            log.info("订阅已通知并完成 id=%s email=%s 场次=%d",
+                     sub.id[:8], sub.email, len(matched))
+            return "notified"
+
+    @staticmethod
+    def _source_key(src: dict) -> str:
+        return "|".join([src["provider"], str(src["cinema_id"]),
+                         json.dumps(src.get("provider_options") or {},
+                                    sort_keys=True)])
+
+    def _fetch_source(self, src: dict,
+                      subs: list[Subscription]) -> list[Showtime] | None:
+        """查一个数据源在组内日期并集内的全部场次；失败返回 None。
+
+        每次查询结果都记入数据源健康状态：连续失败达阈值给
+        admin_email 发告警（只发一次），恢复后重置并可发恢复通知。
+        """
+        start = datetime.combine(
+            min(datetime.strptime(s.date_from, "%Y-%m-%d").date()
+                for s in subs),
+            time.min, tzinfo=self.tz)
+        end = datetime.combine(
+            max(datetime.strptime(s.date_to, "%Y-%m-%d").date()
+                for s in subs),
+            time(23, 59, 59), tzinfo=self.tz)
+        watch = Watch(
+            id=f"web-{src['provider']}-{src['cinema_id']}",
+            movie=MovieFilter(title=""), start=start, end=end,
+            sources=[Source(provider=src["provider"],
+                            cinema_id=str(src["cinema_id"]),
+                            cinema_name=src.get("cinema_name", ""),
+                            provider_options=dict(
+                                src.get("provider_options") or {}),
+                            label=src.get("label", ""))],
+            cinema_name=src.get("cinema_name", ""))
+        try:
+            provider = self._provider(src["provider"])
+            showtimes = provider.fetch_showtimes(watch)
+        except Exception as e:  # noqa: BLE001 - 单源失败不拖垮其他订阅
+            log.warning("数据源 %s:%s 查询失败: %s",
+                        src["provider"], src["cinema_id"], e)
+            self._record_source_result(src, ok=False, error=str(e))
+            return None
+        log.info("数据源 %s:%s 场次 %d（供 %d 个订阅共用）",
+                 src["provider"], src["cinema_id"],
+                 len(showtimes), len(subs))
+        self._record_source_result(src, ok=True)
+        return showtimes
+
+    def _record_source_result(self, src: dict, *, ok: bool,
+                              error: str = "") -> None:
+        """更新数据源健康状态，必要时发失败告警/恢复通知。
+
+        告警邮件发送失败不影响轮询，且不标记已告警（下一轮失败
+        时重试）；未配 admin_email 只记日志。
+        """
+        now = self.now()
+        key = self._source_key(src)
+        prev = self.store.get_source_health(key) or {}
+        label = src.get("label") or src["provider"]
+        name = src.get("cinema_name") or ""
+        base = {"provider": src["provider"],
+                "cinema_id": str(src["cinema_id"]),
+                "label": f"{label} {name}".strip(),
+                "last_checked_at": now.isoformat()}
+        if ok:
+            was_alerted = bool(prev.get("alerted"))
+            failures_before = int(prev.get("consecutive_failures") or 0)
+            self.store.upsert_source_health(
+                key, **base, consecutive_failures=0, last_error="",
+                last_success_at=now.isoformat(), alerted=0)
+            if was_alerted and self.config.admin_email:
+                self._send_admin_mail(
+                    f"【Matinee】数据源已恢复：{base['label']}",
+                    f"数据源 {src['provider']}:{src['cinema_id']}"
+                    f"（{base['label']}）已恢复正常查询。\n"
+                    f"此前连续失败 {failures_before} 轮，"
+                    f"恢复时间 {now.strftime('%Y-%m-%d %H:%M:%S')}。\n\n"
+                    "Matinee\n", kind="recovery")
+            return
+        failures = int(prev.get("consecutive_failures") or 0) + 1
+        alerted = bool(prev.get("alerted"))
+        threshold = self.config.failure_alert_threshold
+        if failures >= threshold and not alerted:
+            if self.config.admin_email:
+                sent = self._send_admin_mail(
+                    f"【Matinee】数据源连续失败告警：{base['label']}",
+                    f"数据源 {src['provider']}:{src['cinema_id']}"
+                    f"（{base['label']}）已连续失败 {failures} 轮"
+                    f"（阈值 {threshold} 轮）。\n"
+                    f"最近错误：{error[:300]}\n"
+                    f"时间：{now.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                    "该数据源的订阅暂时查不到新场次，其他数据源不受"
+                    "影响；恢复后会再发一封恢复通知。\n\nMatinee\n",
+                    kind="alert")
+                alerted = sent  # 发失败则下一轮再试，不算已告警
+            else:
+                log.warning("数据源 %s:%s 连续失败 %d 轮（未配 "
+                            "admin_email，只记日志）",
+                            src["provider"], src["cinema_id"], failures)
+                alerted = True
+        self.store.upsert_source_health(
+            key, **base, consecutive_failures=failures,
+            last_error=error[:500], alerted=1 if alerted else 0)
+
+    def _send_admin_mail(self, subject: str, body: str, *,
+                         kind: str) -> bool:
+        try:
+            self.mailer.send(self.config.admin_email, subject, body)
+        except MailError as e:
+            self.store.log_notification(
+                email=self.config.admin_email, kind=kind,
+                status="error", detail=str(e), now=self.now())
+            log.error("管理员告警邮件发送失败（不影响轮询）: %s", e)
+            return False
+        self.store.log_notification(
+            email=self.config.admin_email, kind=kind, status="ok",
+            detail=subject, now=self.now())
+        return True
+
+    def _sub_watch(self, sub: Subscription) -> Watch:
+        # 日期范围整段放行，开场时间窗按天在 _match_for_sub 里过滤
+        # （多日时不能把中间几天的凌晨也算进时间窗）
+        start = datetime.combine(
+            datetime.strptime(sub.date_from, "%Y-%m-%d").date(),
+            time.min, tzinfo=self.tz)
+        end = datetime.combine(
+            datetime.strptime(sub.date_to, "%Y-%m-%d").date(),
+            time(23, 59, 59), tzinfo=self.tz)
+        return Watch(
+            id=sub.id, movie=MovieFilter(title=sub.movie_title),
+            start=start, end=end,
+            sources=[Source(provider=s["provider"],
+                            cinema_id=str(s["cinema_id"]),
+                            cinema_name=s.get("cinema_name", ""),
+                            provider_options=dict(
+                                s.get("provider_options") or {}),
+                            label=s.get("label", ""))
+                     for s in sub.sources],
+            cinema_name=sub.cinema_name,
+            version_keywords=sub.version_keywords,
+            language_keywords=sub.language_keywords,
+            seat_zone=sub.seat_zone or None)
+
+    @staticmethod
+    def _parse_hhmm(value: str, default: time) -> time:
+        if not value:
+            return default
+        hour, minute = value.split(":")
+        return time(int(hour), int(minute))
+
+    def _match_for_sub(self, sub: Subscription,
+                       fetched: dict[str, list[Showtime] | None]
+                       ) -> list[Showtime]:
+        watch = self._sub_watch(sub)
+        candidates: list[Showtime] = []
+        for src in sub.sources:
+            showtimes = fetched.get(self._source_key(src))
+            if not showtimes:
+                continue
+            label = src.get("label") or src["provider"]
+            for original in showtimes:
+                # 深拷贝：同一批场次被多个订阅共用，enrichment 不能串扰
+                s = copy.deepcopy(original)
+                s.sources = [{
+                    "source_id": f"{src['provider']}:{src['cinema_id']}",
+                    "provider": src["provider"], "label": label,
+                    "cinema_id": str(src["cinema_id"]),
+                    "cinema_name": s.cinema_name or src.get("cinema_name", ""),
+                    "booking_url": s.booking_url,
+                    "showtime_id": s.showtime_id,
+                    "status": s.status.value,
+                }]
+                candidates.append(s)
+        time_from = self._parse_hhmm(sub.time_from, time.min)
+        time_to = self._parse_hhmm(sub.time_to, time(23, 59, 59))
+        matched = [s for s in merge_showtimes(candidates)
+                   if s.status == ShowtimeStatus.ON_SALE
+                   and showtime_matches(watch, s)
+                   and time_from <= s.start_time.time() <= time_to]
+        return sorted(matched, key=lambda s: s.start_time)
+
+    def _enrich_seat_zone(self, sub: Subscription,
+                          showtimes: list[Showtime]) -> None:
+        """给将通知的场次补座位区域信息（失败/不支持照常通知）。"""
+        zone = parse_seat_zone(sub.seat_zone)
+        for s in showtimes:
+            candidates: list[str] = []
+            for name in ([(s.seat_map_ref or {}).get("provider"), s.provider]
+                         + [src.get("provider") for src in s.sources]):
+                if name and name not in candidates:
+                    candidates.append(name)
+            seats, error = None, None
+            for name in candidates:
+                try:
+                    fetch = getattr(self._provider(name),
+                                    "fetch_seat_map", None)
+                    if not callable(fetch):
+                        continue
+                    seats = fetch(s)
+                except Exception as e:  # noqa: BLE001
+                    error = str(e) or type(e).__name__
+                    seats = None
+                    continue
+                if seats is not None:
+                    error = None
+                    break
+            if seats is not None:
+                s.seat_zone_info, s.seat_zone_summary = summarize_zone(
+                    seats, zone)
+            elif error:
+                s.seat_zone_info = (f"目标区域 {zone.label}："
+                                    f"座位信息查询失败（{error}）")
+            else:
+                s.seat_zone_info = (f"目标区域 {zone.label}："
+                                    "数据源无座位图信息")

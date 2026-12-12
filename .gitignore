@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+data/
+config.json
+*.zip
+.DS_Store
+web.json
+*.db
+.env
+*.env
+!.env.example

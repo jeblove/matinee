@@ -1,0 +1,85 @@
+{
+  "invite_codes": [
+    "改成你的邀请码"
+  ],
+  "host": "127.0.0.1",
+  "port": 8765,
+  "base_url": "",
+  "database": "data/web.db",
+  "outbox_dir": "data/outbox",
+  "poll_interval_seconds": 300,
+  "timezone": "Asia/Shanghai",
+  "mail_provider": "smtp",
+  "mail_from": "",
+  "resend_api_key_env": "RESEND_API_KEY",
+  "mail_fallback_smtp": true,
+  "smtp": {
+    "from": "",
+    "host": "",
+    "password_env": "CINEMA_SMTP_PASSWORD",
+    "port": 465,
+    "starttls": false,
+    "use_ssl": true,
+    "username": ""
+  },
+  "preset_cinemas": [
+    {
+      "name": "金逸影城（示例激光IMAX店）",
+      "sources": [
+        {
+          "cinema": {
+            "id": "1001",
+            "name": "金逸影城（示例激光IMAX店）"
+          },
+          "label": "金逸官网",
+          "provider": "jycinema",
+          "provider_options": {}
+        },
+        {
+          "cinema": {
+            "id": "20001",
+            "name": "金逸影城（示例激光IMAX店）"
+          },
+          "label": "猫眼",
+          "provider": "maoyan",
+          "provider_options": {}
+        }
+      ]
+    },
+    {
+      "name": "万达影城（示例IMAXGT激光店）",
+      "sources": [
+        {
+          "cinema": {
+            "id": "3001",
+            "name": "万达影城（示例IMAXGT激光店）"
+          },
+          "label": "万达官网",
+          "provider": "wanda",
+          "provider_options": {}
+        },
+        {
+          "cinema": {
+            "id": "20003",
+            "name": "万达影城（示例IMAXGT激光店）"
+          },
+          "label": "猫眼",
+          "provider": "maoyan",
+          "provider_options": {}
+        }
+      ]
+    }
+  ],
+  "extra_cities": {},
+  "max_active_per_email": 5,
+  "submit_per_ip_per_hour": 10,
+  "submit_per_email_per_hour": 5,
+  "verify_ttl_hours": 48,
+  "max_days_ahead": 60,
+  "trust_proxy": false,
+  "admin_email": "",
+  "failure_alert_threshold": 6,
+  "max_date_range_days": 14,
+  "captcha_enabled": true,
+  "admin_token": ""
+}

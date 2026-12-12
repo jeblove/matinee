@@ -1,0 +1,36 @@
+services:
+  # 部署方式一：个人版（默认启动这个，行为与之前一致）
+  matinee:
+    build: .
+    container_name: matinee
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./data:/app/data
+      # 外部影院插件（可选）：把插件目录挂进来，
+      # 并在 config.json 里写 "plugin_dirs": ["plugins"]
+      # - ./plugins:/app/plugins:ro
+
+  # 部署方式二：网页订阅版（多用户，profile 区分，不影响个人版）
+  # 启动：cp web.example.json web.json 改好邀请码/SMTP 后
+  #       docker compose --profile web up -d web
+  web:
+    build: .
+    container_name: matinee-web
+    restart: unless-stopped
+    profiles: ["web"]
+    command: ["python3", "-m", "cinema_watcher", "web", "--config", "web.json"]
+    environment:
+      TZ: Asia/Shanghai
+      # SMTP 密码/授权码走环境变量，不要写进 web.json
+      CINEMA_SMTP_PASSWORD: "${CINEMA_SMTP_PASSWORD:-}"
+      # 邀请码也可走环境变量（逗号分隔），与 web.json 里合并
+      CINEMA_INVITE_CODES: "${CINEMA_INVITE_CODES:-}"
+    ports:
+      # 默认只绑本机，前面挂反向代理做 HTTPS；直连测试可改成 "8765:8765"
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./web.json:/app/web.json:ro
+      - ./data:/app/data

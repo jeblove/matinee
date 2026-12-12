@@ -1,0 +1,111 @@
+{
+  "timezone": "Asia/Shanghai",
+  "poll_interval_seconds": 300,
+  "jitter_seconds": 30,
+  "state_file": "data/state.json",
+  "http_timeout_seconds": 20,
+  "plugin_dirs": [],
+  "notifiers": [
+    {
+      "type": "console"
+    }
+  ],
+  "watches": [
+    {
+      "id": "example-watch-a",
+      "enabled": true,
+      "cinema_name": "金逸影城（示例激光IMAX店）",
+      "trigger_policy": "any",
+      "sources": [
+        {
+          "provider": "jycinema",
+          "label": "金逸官网",
+          "cinema": {
+            "id": "1001",
+            "name": "金逸影城（示例激光IMAX店）"
+          },
+          "provider_options": {}
+        },
+        {
+          "provider": "maoyan",
+          "label": "猫眼",
+          "cinema": {
+            "id": "20001",
+            "name": "金逸影城（示例激光IMAX店）"
+          },
+          "provider_options": {}
+        }
+      ],
+      "movie": {
+        "title": "复仇者联盟5",
+        "aliases": [
+          "复仇者联盟 5"
+        ],
+        "exclude_keywords": [],
+        "match_mode": "contains"
+      },
+      "time_range": {
+        "start": "2026-12-21T00:00:00",
+        "end": "2026-12-21T23:59:59"
+      },
+      "filters": {
+        "version_keywords": [],
+        "language_keywords": [],
+        "exclude_version_keywords": [],
+        "exclude_language_keywords": [],
+        "hall_keywords": []
+      },
+      "trigger_statuses": [
+        "on_sale"
+      ],
+      "notify_on_first_run": true,
+      "seat_alert": {
+        "enabled": true,
+        "min_available": 50,
+        "min_ratio": 0.2
+      },
+      "seat_zone": "中间区"
+    },
+    {
+      "id": "example-watch-b",
+      "enabled": true,
+      "cinema_name": "示例影城（IMAX激光店）",
+      "trigger_policy": "any",
+      "sources": [
+        {
+          "provider": "maoyan",
+          "label": "猫眼",
+          "cinema": {
+            "id": "20002",
+            "name": "示例影城（IMAX激光店）"
+          },
+          "provider_options": {}
+        }
+      ],
+      "movie": {
+        "title": "复仇者联盟5",
+        "aliases": [
+          "复仇者联盟 5"
+        ],
+        "exclude_keywords": [],
+        "match_mode": "contains"
+      },
+      "time_range": {
+        "start": "2026-12-21T00:00:00",
+        "end": "2026-12-21T23:59:59"
+      },
+      "filters": {
+        "version_keywords": [],
+        "language_keywords": [],
+        "exclude_version_keywords": [],
+        "exclude_language_keywords": [],
+        "hall_keywords": []
+      },
+      "trigger_statuses": [
+        "on_sale"
+      ],
+      "notify_on_first_run": true,
+      "seat_zone": "G14:I23"
+    }
+  ]
+}
