@@ -19,7 +19,7 @@ jobs:
           ver="$(python3 -c 'import cinema_watcher; print(cinema_watcher.__version__)')"
           echo "tag=$tag package=$ver"
           test "$tag" = "$ver"
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
