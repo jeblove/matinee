@@ -448,7 +448,7 @@ def render_my_page(email: str, subs: list, token: str,
 {notice_html}
 {body}
 <p><a href="/">返回订阅页</a></p>
-<footer>Matinee v{__version__}</footer>
+<footer>Powered by <a href="https://github.com/jeblove/matinee" target="_blank" rel="noopener">Matinee</a> v{__version__}</footer>
 </main></body></html>"""
 
 
@@ -533,7 +533,7 @@ def render_edit_page(config: WebConfig, sub, token: str) -> str:
 <div id="msg"></div>
 </form>
 <p><a href="/my?token={quote(token)}">返回我的订阅</a></p>
-<footer>Matinee v{__version__}</footer></main>
+<footer>Powered by <a href="https://github.com/jeblove/matinee" target="_blank" rel="noopener">Matinee</a> v{__version__}</footer></main>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,
@@ -673,7 +673,7 @@ def render_admin_page(stats: dict, token: str = "",
 <h2>数据源轮询状态</h2>
 <table class="admin"><tr><th>数据源</th><th>连续失败</th>
 <th>最近检查/错误</th></tr>{health_rows}</table>
-<footer>Matinee v{__version__}</footer>
+<footer>Powered by <a href="https://github.com/jeblove/matinee" target="_blank" rel="noopener">Matinee</a> v{__version__}</footer>
 </main></body></html>"""
 
 
@@ -901,7 +901,7 @@ def render_page(config: WebConfig) -> str:
 {query_captcha_block}
 <button type="button" id="query_btn">发送查询链接</button>
 <div id="query_msg"></div>
-<footer>Matinee v{__version__}</footer></main>
+<footer>Powered by <a href="https://github.com/jeblove/matinee" target="_blank" rel="noopener">Matinee</a> v{__version__}</footer></main>
 <script>
 const $=id=>document.getElementById(id);
 const msg=(t,ok)=>{{const m=$('msg');m.textContent=t;m.className=ok?'ok':'err';}};

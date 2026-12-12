@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # 项目零第三方依赖，只需维护 GitHub Actions 版本
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

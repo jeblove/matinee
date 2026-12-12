@@ -1,5 +1,11 @@
 # Matinee
 
+[![CI](https://github.com/jeblove/matinee/actions/workflows/ci.yml/badge.svg)](https://github.com/jeblove/matinee/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jeblove/matinee)](https://github.com/jeblove/matinee/releases)
+[![License](https://img.shields.io/github/license/jeblove/matinee)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
+[![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fjeblove%2Fmatinee-0db7ed)](https://github.com/jeblove/matinee/pkgs/container/matinee)
+
 定时查询影院官网/票务平台排片，盯住你设置的目标 **影院 + 电影 + 时间范围**（版本/语言/影厅可选），
 一旦「放票」（出现可购场次）就触发通知。通知只留接口，渠道自己接。
 
@@ -33,7 +39,7 @@
 
 ```bash
 cd matinee
-cp config.example.json config.json   # 仓库里已附一份同内容的 config.json，可直接改
+cp config.example.json config.json   # 复制示例配置，改成你的目标与通知渠道
 python3 -m cinema_watcher -c config.json validate      # 校验配置
 python3 -m cinema_watcher -c config.json check         # 只查一轮
 python3 -m cinema_watcher -c config.json run           # 常驻盯盘
