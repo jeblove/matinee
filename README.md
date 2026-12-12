@@ -419,6 +419,9 @@ docker compose logs -f
 `config.json` 与 `data/` 通过 volume 挂载，改配置后 `docker compose restart` 即可，
 去重状态不会丢。
 
+也可以直接拉预构建镜像（amd64 / arm64，每次打 `v*` tag 自动发布到 GHCR），
+把 compose 里的 `build: .` 换成 `image: ghcr.io/jeblove/matinee:latest` 即可。
+
 ### systemd（裸机）
 
 ```bash

@@ -1,0 +1,12 @@
+.git
+.github
+__pycache__
+*.pyc
+data/
+config.json
+web.json
+*.db
+.env
+*.env
+*.zip
+tests/
