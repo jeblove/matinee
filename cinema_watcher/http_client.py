@@ -38,7 +38,16 @@ class HttpClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 text = resp.read().decode("utf-8", errors="replace")
-                return resp.status, text, dict(resp.headers)
+                # 重复响应头（如多个 Set-Cookie）不能用 dict() 压掉，
+                # 同名头以换行合并保留（淘票票 mtop 的 _m_h5_tk 与
+                # _m_h5_tk_enc 两个 cookie 都要带回，缺一签名不过）
+                merged: dict[str, str] = {}
+                for key, value in resp.headers.items():
+                    if key in merged:
+                        merged[key] = merged[key] + "\n" + value
+                    else:
+                        merged[key] = value
+                return resp.status, text, merged
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", errors="replace") if e.fp else ""
             raise ProviderError(f"HTTP {e.code} {method} {url}: {text[:300]}") from e

@@ -29,7 +29,7 @@ from ..merging import merge_showtimes
 from ..models import Showtime, ShowtimeStatus
 from ..providers import get_provider
 from ..seat_zone import parse_seat_zone, summarize_zone
-from .config import WebConfig
+from .config import MAOYAN_CITY_TAOPIAOPIAO, WebConfig
 from .mailer import Mailer, MailError
 from .store import InviteCode, Subscription, SubscriptionStore
 
@@ -517,11 +517,54 @@ class SubscriptionService:
         cinema_name = str(form.get("cinema_name", "")).strip()
         if not cinema_id.isdigit() or not cinema_name:
             raise WebError("请先搜索并选择影院")
-        return cinema_name, [{
+        sources = [{
             "provider": "maoyan", "label": "猫眼",
             "cinema_id": cinema_id, "cinema_name": cinema_name,
             "provider_options": {},
         }]
+        # 自动补淘票票线：猫眼与淘票票是国内仅有的两个独立第三方
+        # 票务数据源，放票先后不定，双线并行谁先放谁通知。解析
+        # 失败（城市不在映射表/没搜到同名影院/接口故障）只降级为
+        # 猫眼单线，绝不阻塞订阅。
+        tpp = self._resolve_taopiaopiao_source(form, cinema_name)
+        if tpp is not None:
+            sources.append(tpp)
+        return cinema_name, sources
+
+    def _resolve_taopiaopiao_source(
+            self, form: dict, cinema_name: str) -> dict | None:
+        try:
+            city_id = int(form.get("city_id") or 0)
+        except (TypeError, ValueError):
+            return None
+        params = MAOYAN_CITY_TAOPIAOPIAO.get(city_id)
+        if params is None:
+            return None
+        city_code, latitude, longitude = params
+        try:
+            provider = self._provider("taopiaopiao")
+            search = getattr(provider, "search_cinemas", None)
+            if search is None:
+                return None
+            results = search(cinema_name, city_code, latitude, longitude)
+        except Exception as e:  # noqa: BLE001 - 补源失败不阻塞订阅
+            log.warning("淘票票补源解析失败（%s）: %s", cinema_name, e)
+            return None
+        # 只接受同名（或互为子串）的影院，避免补错店
+        for item in results or []:
+            name = (item.get("nm") or "").strip()
+            if name and (name == cinema_name or name in cinema_name
+                         or cinema_name in name):
+                log.info("淘票票补源: %s -> id=%s %s",
+                         cinema_name, item.get("id"), name)
+                return {
+                    "provider": "taopiaopiao", "label": "淘票票",
+                    "cinema_id": str(item["id"]),
+                    "cinema_name": name,
+                    "provider_options": {},
+                }
+        log.info("淘票票未搜到同名影院，不补源: %s", cinema_name)
+        return None
 
     # ---- 验证 / 取消 ----
     def verify(self, token: str) -> Subscription:

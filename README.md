@@ -11,8 +11,8 @@
 
 - **插件式接入影院**：核心只管配置、轮询、匹配、去重、通知；每家影院是一个 provider 插件，
   实现一个 `fetch_showtimes()` 即可接入，不用改核心代码。
-- **目前内置**：金逸影城官网直连（`jycinema`）；万达影城官网直连（`wanda`，签名接口）；猫眼电影（`maoyan`，一个插件覆盖猫眼上几乎所有影院，官网不维护的影院走这个）。其他影院后续按模板加插件。
-- **双线并行（双重保险）**：一个 watch 可同时配官网 + 猫眼两个数据源并行盯，
+- **目前内置**：金逸影城官网直连（`jycinema`）；万达影城官网直连（`wanda`，签名接口）；猫眼电影（`maoyan`）与淘票票（`taopiaopiao`，mtop 签名接口、明文票价），各一个插件覆盖平台上几乎所有影院，官网不维护的影院走这两个。猫眼与淘票票是国内仅有的两个独立第三方票务数据源（美团=猫眼、抖音/大麦=淘票票同源），放票先后不定，建议双开。其他影院后续按模板加插件。
+- **多线并行（多重保险）**：一个 watch 可同时配官网 + 猫眼 + 淘票票等多个数据源并行盯，
   任一源先放票就通知；同一场次两源都报只通知一次（跨源去重），
   单源挂了另一源照常工作。
 - **零第三方依赖**：Python ≥ 3.10 标准库即可运行，方便部署到自己的服务器。
@@ -52,6 +52,7 @@ python3 -m cinema_watcher providers                    # 已接入的影院插�
 python3 -m cinema_watcher -c config.json test-notify   # 给所有通知渠道发测试通知
 python3 -m cinema_watcher -c config.json probe jycinema 1001 --days 3
 python3 -m cinema_watcher search maoyan 示例影城 --city-id 20   # 按名找猫眼影院 id（广州 city-id=20）
+python3 -m cinema_watcher search taopiaopiao 示例影城 --city-id 440100  # 按名找淘票票影院 id（--city-id 填国标行政区划码，广州=440100）
 python3 -m cinema_watcher search wanda 示例IMAXGT --city-id 358          # 按名找万达 storeId（--city-id 填万达 locationId，东莞=358，与猫眼 cityId 不同）
 # probe：直连拉某影院未来 N 天全部场次，调试/验证新影院插件用
 python3 -m cinema_watcher -c config.json check --dry-run   # 查一轮但不发通知
@@ -97,7 +98,7 @@ python3 -m unittest discover -s tests                  # 跑测试
 | `trigger_statuses` | 哪些状态触发通知，默认 `["on_sale"]`；可选 `sold_out`/`not_on_sale`/`unknown` |
 | `poll_interval_seconds` | 该 watch 单独的轮询间隔（可选，覆盖全局） |
 | `notify_on_first_run` | 首次运行就已放票时是否通知，默认 `true` |
-| `provider_options` | 插件专属选项（多源时写在每个 source 里）。金逸可选：`film_id_alt`（官网影片 id，如《复仇者联盟5》为 `6001`，填了只查该片；**默认留空查当天全部影片，未上映片也能盯，建议留空**）、`channel_code`/`channel_id`、`base_url`、`max_days`（逐日查询上限，默认 62 天）。猫眼按名配置时填 `city_id`（广州=20）；万达按名配置时填 `location_id`（万达城市 id，东莞=358，与猫眼 cityId 不同），可选 `base_url` 切换接口域名 |
+| `provider_options` | 插件专属选项（多源时写在每个 source 里）。金逸可选：`film_id_alt`（官网影片 id，如《复仇者联盟5》为 `6001`，填了只查该片；**默认留空查当天全部影片，未上映片也能盯，建议留空**）、`channel_code`/`channel_id`、`base_url`、`max_days`（逐日查询上限，默认 62 天）。猫眼按名配置时填 `city_id`（广州=20）；淘票票按名配置时填 `city_code`（国标行政区划码，广州=440100），可选 `latitude`/`longitude`（城市中心坐标）；万达按名配置时填 `location_id`（万达城市 id，东莞=358，与猫眼 cityId 不同），可选 `base_url` 切换接口域名 |
 
 ## 双线并行配置示例
 
@@ -270,7 +271,7 @@ python3 -m cinema_watcher -c config.json probe my_cinema <影院代号> --days 3
 
 像 whenreset 那类「填邮箱订阅一次、事件发生发邮件」的玩法，面向
 邀请制（邀请码准入），不是公开服务。用户在网页上填邀请码、邮箱，
-选影院（猫眼按城市+关键词搜索点选，覆盖全国；管理员也可在
+选影院（猫眼按城市+关键词搜索点选，覆盖全国，选中后自动补一条淘票票线双线并行；管理员也可在
 `preset_cinemas` 预置影院，如金逸示例店官网+猫眼双线）、电影名、
 日期、开场时间范围（可选，按开场时间匹配）、版本/语言关键词
 （可选，如 IMAX/原版）、座位区域（可选：不限/中间区/后排中间区/

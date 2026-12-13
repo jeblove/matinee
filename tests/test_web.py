@@ -517,6 +517,67 @@ class CinemaOptionsTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 502)
 
 
+class FakeTaopiaopiaoProvider(FakeProvider):
+    def __init__(self, results=None, error=False):
+        super().__init__("taopiaopiao", [])
+        self.results = results if results is not None else [
+            {"id": "30001", "nm": "金逸示例店", "addr": "示例区"}]
+        self.error = error
+        self.search_calls = []
+
+    def search_cinemas(self, keyword, city_code, latitude="",
+                       longitude=""):
+        self.search_calls.append((keyword, city_code, latitude, longitude))
+        if self.error:
+            raise RuntimeError("taopiaopiao down")
+        return list(self.results)
+
+
+class TaopiaopiaoAutoSourceTest(unittest.TestCase):
+    """搜索选中的影院自动补淘票票线（猫眼+淘票票双线）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _service(self, tpp):
+        return make_service(
+            self.tmp.name,
+            providers={"maoyan": FakeProvider("maoyan", []),
+                       "taopiaopiao": tpp},
+            mailer=self.mailer)
+
+    def test_searched_cinema_gets_taopiaopiao_source(self):
+        tpp = FakeTaopiaopiaoProvider()
+        sub = self._service(tpp).create_subscription(form(city_id="20"))
+        providers = [s["provider"] for s in sub.sources]
+        self.assertEqual(providers, ["maoyan", "taopiaopiao"])
+        self.assertEqual(sub.sources[1]["cinema_id"], "30001")
+        # 广州猫眼 id=20 -> 国标码 440100
+        self.assertEqual(tpp.search_calls[0][1], "440100")
+
+    def test_name_mismatch_no_auto_source(self):
+        tpp = FakeTaopiaopiaoProvider(results=[
+            {"id": "30009", "nm": "完全不同的影城", "addr": ""}])
+        sub = self._service(tpp).create_subscription(form(city_id="20"))
+        self.assertEqual([s["provider"] for s in sub.sources], ["maoyan"])
+
+    def test_search_error_does_not_block_subscription(self):
+        tpp = FakeTaopiaopiaoProvider(error=True)
+        sub = self._service(tpp).create_subscription(form(city_id="20"))
+        self.assertEqual(sub.status, "pending")
+        self.assertEqual([s["provider"] for s in sub.sources], ["maoyan"])
+
+    def test_unknown_city_no_auto_source(self):
+        tpp = FakeTaopiaopiaoProvider()
+        sub = self._service(tpp).create_subscription(form(city_id="999"))
+        self.assertEqual([s["provider"] for s in sub.sources], ["maoyan"])
+        self.assertEqual(tpp.search_calls, [])
+
+
 class QueryMySubscriptionsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
