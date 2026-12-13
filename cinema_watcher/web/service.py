@@ -71,6 +71,9 @@ class SubscriptionService:
         # 在锁内做并复查状态，防重复发信
         self._notify_lock = threading.Lock()
         self._immediate_threads: list[threading.Thread] = []
+        # 已放票边界：(数据源key, 片名) -> 该源该片已放到的最晚日期，
+        # 每轮查询顺带更新，供自适应轮询算「目标日期离边界多远」
+        self._horizons: dict[tuple[str, str], date] = {}
 
     def now(self) -> datetime:
         return self._now_fn()
@@ -863,12 +866,17 @@ class SubscriptionService:
         return "\n".join(lines) + "\n"
 
     def next_poll_interval_seconds(self) -> int:
-        """自适应轮询间隔：按活跃订阅最近的目标日期分档。
+        """自适应轮询间隔：多因素分档，取最勤的一档。
 
-        目标日期越远查得越疏（省上游请求），越临近放票窗口查得越勤；
+        因素一「距目标日期」：>7 天 1800 秒；4-7 天 900 秒；
+        2-3 天基准间隔；1 天内 120 秒。
+        因素二「目标日期离已放票边界」：影院放票是滚动/分批推进的，
+        目标日期只比当前已放到的最晚日期多 1 天时，下一次放票
+        大概率直接就是它（哪怕距目标还有一周，如预售大片），
+        故差 1 天 120 秒、差 2-3 天基准间隔、差 4-7 天 900 秒、
+        更远 1800 秒。边界由每轮查询顺带记录（_horizons），
+        尚未查到该片任何场次时只用因素一。
         无活跃订阅或关掉 adaptive_polling 时用基准间隔。
-        分档：>7 天 1800 秒；4-7 天 900 秒；2-3 天基准间隔；
-        1 天内（含当天/已过）120 秒。
         """
         base = self.config.poll_interval_seconds
         if not self.config.adaptive_polling:
@@ -876,27 +884,32 @@ class SubscriptionService:
         subs = self.store.active()
         if not subs:
             return base
+
+        def tier(days: int) -> int:
+            if days <= 1:
+                return 120
+            if days <= 3:
+                return base
+            if days <= 7:
+                return 900
+            return 1800
+
         today = self.now().date()
-        nearest = None
+        best = None
         for sub in subs:
             try:
-                d = datetime.strptime(
+                target = datetime.strptime(
                     sub.date_from or sub.date, "%Y-%m-%d").date()
             except (ValueError, TypeError):
                 continue
-            days = (d - today).days
-            nearest = days if nearest is None else min(nearest, days)
-        if nearest is None:
-            return base
-        if nearest <= 1:
-            tier = 120
-        elif nearest <= 3:
-            tier = base
-        elif nearest <= 7:
-            tier = 900
-        else:
-            tier = 1800
-        return tier
+            cand = tier((target - today).days)
+            for src in sub.sources:
+                horizon = self._horizons.get(
+                    (self._source_key(src), sub.movie_title))
+                if horizon is not None:
+                    cand = min(cand, tier((target - horizon).days))
+            best = cand if best is None else min(best, cand)
+        return best if best is not None else base
 
     # ---- 合并盯盘一轮 ----
     def check_once(self) -> dict:
@@ -923,6 +936,13 @@ class SubscriptionService:
             stats["sources_fetched"] += 1
             if fetched[key] is None:
                 stats["source_errors"] += 1
+
+        for key, shows in fetched.items():
+            for s in shows or []:
+                d = s.start_time.date()
+                hk = (key, s.movie_title)
+                if hk not in self._horizons or d > self._horizons[hk]:
+                    self._horizons[hk] = d
 
         for sub in subs:
             matched = self._match_for_sub(sub, fetched)

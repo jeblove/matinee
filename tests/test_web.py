@@ -1505,3 +1505,17 @@ class AdaptivePollingTest(unittest.TestCase):
         self.service.config.adaptive_polling = False
         self._add_active("2026-12-25")
         self.assertEqual(self.service.next_poll_interval_seconds(), 300)
+
+
+class AdaptivePollingHorizonTest(AdaptivePollingTest):
+    def test_horizon_gap_overrides_far_target(self):
+        # 目标 12-21 距今 9 天（本应 1800），但已放边界到 12-20，
+        # 只差 1 天 -> 120 秒
+        sub = self._add_active("2026-12-21")
+        self.assertEqual(self.service.next_poll_interval_seconds(), 1800)
+        from datetime import date as _date
+        key = self.service._source_key(sub.sources[0])
+        self.service._horizons[(key, sub.movie_title)] = _date(2026, 12, 20)
+        self.assertEqual(self.service.next_poll_interval_seconds(), 120)
+        self.service._horizons[(key, sub.movie_title)] = _date(2026, 12, 18)
+        self.assertEqual(self.service.next_poll_interval_seconds(), 300)

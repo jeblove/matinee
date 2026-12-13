@@ -65,8 +65,8 @@ class WebConfig:
     database: str = "data/web.db"
     outbox_dir: str = "data/outbox"
     poll_interval_seconds: int = 300
-    # 自适应轮询（v0.11.0）：按活跃订阅最近目标日期分档调整间隔
-    # （>7 天 30 分钟 / 4-7 天 15 分钟 / 2-3 天用基准 / 1 天内 2 分钟），
+    # 自适应轮询（v0.11.0，v0.11.1 加已放票边界因素）：按距目标日期
+    # 与目标离已放边界的距离分档取更勤者（差 1 天 2 分钟起），
     # poll_interval_seconds 为基准档；关掉则恒定基准间隔。
     adaptive_polling: bool = True
     timezone: str = "Asia/Shanghai"
