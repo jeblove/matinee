@@ -353,7 +353,8 @@ Docker：`docker compose --profile web up -d web`（个人版服务默认
 | `base_url` | 对外访问地址，如 `https://tickets.example.com`，邮件里验证/取消链接用它拼接；留空按 `http://host:port` 生成（仅本地开发）。**上线务必填真实域名**，否则邮件链接打不开 |
 | `database` | sqlite 订阅库路径，默认 `data/web.db`（备份拷这个文件即可） |
 | `outbox_dir` | 开发模式邮件目录，默认 `data/outbox` |
-| `poll_interval_seconds` | 合并盯盘轮询间隔，默认 300 秒，别调太小（数据源是非公开接口） |
+| `poll_interval_seconds` | 合并盯盘基准轮询间隔，默认 300 秒，别调太小（数据源是非公开接口） |
+| `adaptive_polling` | 自适应轮询，默认 `true`：按活跃订阅最近目标日期分档（>7 天 30 分钟 / 4–7 天 15 分钟 / 2–3 天基准 / 1 天内 2 分钟）；设 `false` 恒定基准间隔 |
 | `mail_provider` | 发信通道：`smtp`（默认）或 `resend`（Resend HTTPS API，适合连不上境外 SMTP 的部署机；需先在 Resend 验证发信域名 SPF/DKIM） |
 | `mail_from` | 发件人，如 `Matinee <noreply@matinee.example.com>`；优先于 `smtp.from`，resend 模式必填（或用 `smtp.from`） |
 | `resend_api_key_env` | Resend API Key 的环境变量名，默认 `RESEND_API_KEY`；resend 模式缺 Key 启动即报错（`web-validate` 可查） |

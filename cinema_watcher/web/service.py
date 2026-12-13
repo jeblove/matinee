@@ -862,6 +862,42 @@ class SubscriptionService:
                   "如需监测其他场次，欢迎重新订阅。", "", "Matinee"]
         return "\n".join(lines) + "\n"
 
+    def next_poll_interval_seconds(self) -> int:
+        """自适应轮询间隔：按活跃订阅最近的目标日期分档。
+
+        目标日期越远查得越疏（省上游请求），越临近放票窗口查得越勤；
+        无活跃订阅或关掉 adaptive_polling 时用基准间隔。
+        分档：>7 天 1800 秒；4-7 天 900 秒；2-3 天基准间隔；
+        1 天内（含当天/已过）120 秒。
+        """
+        base = self.config.poll_interval_seconds
+        if not self.config.adaptive_polling:
+            return base
+        subs = self.store.active()
+        if not subs:
+            return base
+        today = self.now().date()
+        nearest = None
+        for sub in subs:
+            try:
+                d = datetime.strptime(
+                    sub.date_from or sub.date, "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                continue
+            days = (d - today).days
+            nearest = days if nearest is None else min(nearest, days)
+        if nearest is None:
+            return base
+        if nearest <= 1:
+            tier = 120
+        elif nearest <= 3:
+            tier = base
+        elif nearest <= 7:
+            tier = 900
+        else:
+            tier = 1800
+        return tier
+
     # ---- 合并盯盘一轮 ----
     def check_once(self) -> dict:
         now = self.now()

@@ -1466,3 +1466,42 @@ class MaoyanCitiesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdaptivePollingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.service = make_service(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _add_active(self, date_str):
+        from cinema_watcher.web.store import Subscription
+        sub = Subscription(
+            email="a@example.com", cinema_name="金逸示例店",
+            sources=[{"provider": "maoyan", "cinema_id": "20001",
+                      "cinema_name": "金逸示例店"}],
+            movie_title="复仇者联盟5", date=date_str, status="active")
+        self.service.store.create(sub, "tok", "hash2", NOW)
+        self.service.store.update(sub.id, status="active")
+        return sub
+
+    def test_no_active_uses_base(self):
+        self.assertEqual(self.service.next_poll_interval_seconds(), 300)
+
+    def test_tiers_by_nearest_date(self):
+        # NOW=2026-12-12；最近目标日期决定分档
+        self._add_active("2026-12-25")   # 13 天后
+        self.assertEqual(self.service.next_poll_interval_seconds(), 1800)
+        self._add_active("2026-12-18")   # 6 天后
+        self.assertEqual(self.service.next_poll_interval_seconds(), 900)
+        self._add_active("2026-12-14")   # 2 天后
+        self.assertEqual(self.service.next_poll_interval_seconds(), 300)
+        self._add_active("2026-12-13")   # 1 天后
+        self.assertEqual(self.service.next_poll_interval_seconds(), 120)
+
+    def test_disabled_uses_base(self):
+        self.service.config.adaptive_polling = False
+        self._add_active("2026-12-25")
+        self.assertEqual(self.service.next_poll_interval_seconds(), 300)

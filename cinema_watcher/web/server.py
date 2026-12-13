@@ -316,16 +316,18 @@ def serve(config: WebConfig) -> None:
                 service.check_once()
             except Exception:  # noqa: BLE001 - 一轮失败不能停掉盯盘
                 log.exception("web 盯盘一轮失败，下一轮重试")
-            stop.wait(config.poll_interval_seconds)
+            stop.wait(service.next_poll_interval_seconds())
 
     thread = threading.Thread(target=poll_loop, daemon=True,
                               name="web-poller")
     thread.start()
     mode = "开发模式（邮件写 outbox）" if service.mailer.dev_mode \
         else f"{config.mail_provider} 发信"
-    log.info("网页订阅版已启动 http://%s:%d（%s，轮询 %d 秒，数据库 %s）",
+    log.info("网页订阅版已启动 http://%s:%d（%s，基准轮询 %d 秒%s，数据库 %s）",
              config.host, config.port, mode,
-             config.poll_interval_seconds, config.database)
+             config.poll_interval_seconds,
+             "，自适应分档" if config.adaptive_polling else "",
+             config.database)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

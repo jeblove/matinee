@@ -8,6 +8,7 @@
   "database": "data/web.db",
   "outbox_dir": "data/outbox",
   "poll_interval_seconds": 300,
+  "adaptive_polling": true,
   "timezone": "Asia/Shanghai",
   "mail_provider": "smtp",
   "mail_from": "",

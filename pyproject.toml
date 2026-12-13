@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "matinee"
-version = "0.10.2"
+version = "0.11.0"
 description = "Matinee：定时查官网排片，目标影院/电影/时间/版本/语言场次放票时触发通知，插件式接入各影院"
 readme = "README.md"
 requires-python = ">=3.10"

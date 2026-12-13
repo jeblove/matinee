@@ -65,6 +65,10 @@ class WebConfig:
     database: str = "data/web.db"
     outbox_dir: str = "data/outbox"
     poll_interval_seconds: int = 300
+    # 自适应轮询（v0.11.0）：按活跃订阅最近目标日期分档调整间隔
+    # （>7 天 30 分钟 / 4-7 天 15 分钟 / 2-3 天用基准 / 1 天内 2 分钟），
+    # poll_interval_seconds 为基准档；关掉则恒定基准间隔。
+    adaptive_polling: bool = True
     timezone: str = "Asia/Shanghai"
     http_timeout_seconds: int = 20
     plugin_dirs: list[str] = field(default_factory=list)
@@ -182,6 +186,7 @@ def load_web_config(path: str | Path) -> WebConfig:
         database=str(raw.get("database", "data/web.db")),
         outbox_dir=str(raw.get("outbox_dir", "data/outbox")),
         poll_interval_seconds=int(raw.get("poll_interval_seconds", 300)),
+        adaptive_polling=bool(raw.get("adaptive_polling", True)),
         timezone=str(raw.get("timezone", "Asia/Shanghai")),
         http_timeout_seconds=int(raw.get("http_timeout_seconds", 20)),
         plugin_dirs=list(raw.get("plugin_dirs", [])),
