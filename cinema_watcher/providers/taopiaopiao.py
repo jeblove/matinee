@@ -181,6 +181,24 @@ class TaopiaopiaoProvider(CinemaProvider):
             return ShowtimeStatus.ON_SALE
         return ShowtimeStatus.NOT_ON_SALE
 
+    def fetch_release_date(self, cinema_id: str,
+                           movie_title: str) -> str:
+        """从排片响应 showVos 的 openDay 取上映日（YYYY-MM-DD）。
+
+        淘票票没有电影搜索接口（2026-12-20 实测多个候选 API 名
+        均不存在），这是定档跟踪的后段兜底：仅当该影院已排了
+        这部片时才有数据，未排片/未定档返回空串。
+        """
+        from ..matching import normalize
+        rv = self._mtop(_SCHEDULE_API, "2.0", {
+            "cinemaId": int(cinema_id), "platform": 8})
+        wanted = normalize(movie_title)
+        for show in rv.get("showVos") or []:
+            title = normalize(show.get("showName") or "")
+            if wanted and (wanted in title or title in wanted):
+                return str(show.get("openDay") or "")[:10]
+        return ""
+
     def fetch_showtimes(self, watch: Watch) -> list[Showtime]:
         cinema_id = self._resolve_cinema_id(watch)
         version = str(watch.provider_options.get(

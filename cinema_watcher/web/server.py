@@ -156,7 +156,22 @@ class _Handler(BaseHTTPRequestHandler):
                     query.get("invite_code", ""),
                     query.get("preset_cinema", ""),
                     query.get("cinema_id", ""),
-                    query.get("movie", ""), query.get("date", "")))
+                    query.get("movie", ""), query.get("date", ""),
+                    query.get("cinema_provider", "")))
+            elif parsed.path in ("/admin/subscriptions/cancel",
+                                 "/admin/subscriptions/resend-verify"):
+                form = self._read_form()
+                token = form.get("token", "")
+                if parsed.path.endswith("/cancel"):
+                    self.service.admin_cancel_subscription(
+                        token, form.get("sub_id", ""))
+                    msg = "sub_cancelled"
+                else:
+                    self.service.admin_resend_verify(
+                        token, form.get("sub_id", ""))
+                    msg = "verify_resent"
+                self._redirect(
+                    f"/admin?token=<redacted>&msg={msg}")
             elif parsed.path in ("/verify", "/cancel"):
                 self._send(200, render_confirm_page(
                     parsed.path, query.get("token", "")))
@@ -194,6 +209,8 @@ class _Handler(BaseHTTPRequestHandler):
                                       "把码发给对应用户即可。",
                     "invite_revoked": "邀请码已吊销，该码不能再提交订阅。",
                     "invite_restored": "邀请码已恢复。",
+                    "sub_cancelled": "订阅已取消。",
+                    "verify_resent": "验证邮件已重发（旧链接失效）。",
                 }.get(query.get("msg", ""), "")
                 self._send(200, render_admin_page(stats, token,
                                                   notice=notice),
@@ -631,81 +648,314 @@ $('edit_f').onsubmit=()=>{{
 
 def render_admin_page(stats: dict, token: str = "",
                       notice: str = "") -> str:
-    """管理统计页（服务端渲染，邮箱打码，noindex；含邀请码管理）。"""
+    """管理统计页（服务端渲染，邮箱打码，noindex；含邀请码管理）。
+
+    版式：顶部状态横幅（数据源异常一眼可见）+ 统计卡片 +
+    分区面板（邀请码/订阅/通知/数据源），状态一律彩色徽章，
+    表格窄屏可横向滚动。
+    """
     esc = lambda v: html.escape(str(v or ""))  # noqa: E731
+
+    def short_time(value: str) -> str:
+        text = (value or "")[:16].replace("T", " ")
+        return text[5:] if len(text) == 16 else text
+
+    def badge(text: str, cls: str = "") -> str:
+        return f'<span class="badge {cls}">{esc(text)}</span>'
+
     counts = stats["counts"]
-    cards = [("总订阅", stats["total"])] + [
-        (SubscriptionService._status_cn(s), counts.get(s, 0))
-        for s in ("pending", "active", "done", "cancelled", "expired")]
+    cards = [("总订阅", stats["total"], "")] + [
+        (SubscriptionService._status_cn(s), counts.get(s, 0), s)
+        for s in ("active", "pending", "done", "cancelled", "expired")]
     stat_html = "".join(
-        f'<div class="stat"><div class="num">{n}</div>'
+        f'<div class="stat {cls}"><div class="num">{n}</div>'
         f'<div class="lbl">{esc(label)}</div></div>'
-        for label, n in cards)
+        for label, n, cls in cards)
+
+    health = stats["source_health"]
+    failing = [h for h in health if h["consecutive_failures"]]
+    if failing:
+        worst = max(h["consecutive_failures"] for h in failing)
+        banner = (f'<div class="banner err">⚠ {len(failing)} 个数据源'
+                  f'连续失败中（最高 {worst} 轮），详情见下方'
+                  '「数据源状态」。</div>')
+    elif health:
+        banner = ('<div class="banner ok">✓ 数据源全部正常'
+                  f'（{len(health)} 条线）。</div>')
+    else:
+        banner = ""
+
+    def sub_tags(s) -> str:
+        tags = []
+        if s.mode == "release_day":
+            tags.append(badge("上映首日含点映" if s.include_preview
+                              else "上映首日", "info"))
+        if s.notify_mode == "incremental":
+            tags.append(badge("增量通知", "info"))
+        return ("<br>" + " ".join(tags)) if tags else ""
+
+    def sub_actions(s) -> str:
+        if s.status not in ("pending", "active"):
+            return ""
+        forms = ""
+        if s.status == "pending":
+            forms += (
+                '<form method="post" '
+                'action="/admin/subscriptions/resend-verify" '
+                'onsubmit="return confirm('
+                "'重发验证邮件？之前的验证/取消链接将失效')\">"
+                f'<input type="hidden" name="token" value="{esc(token)}">'
+                f'<input type="hidden" name="sub_id" value="{esc(s.id)}">'
+                '<button type="submit" class="small ghost">'
+                "重发验证</button></form>")
+        forms += (
+            '<form method="post" action="/admin/subscriptions/cancel" '
+            'onsubmit="return confirm(\'确定取消这条订阅？\')">'
+            f'<input type="hidden" name="token" value="{esc(token)}">'
+            f'<input type="hidden" name="sub_id" value="{esc(s.id)}">'
+            '<button type="submit" class="small danger">'
+            "取消</button></form>")
+        return f'<div class="row-actions">{forms}</div>'
+
     sub_rows = "".join(
         f"<tr><td>{esc(SubscriptionService.mask_email(s.email))}</td>"
-        f"<td>{esc(s.cinema_name)}《{esc(s.movie_title)}》<br>"
-        f"{esc(s.date_label)}</td>"
-        f"<td>{esc(SubscriptionService._status_cn(s.status))}</td>"
-        f"<td>{esc(s.created_at[:16].replace('T', ' '))}</td></tr>"
+        f"<td><b>{esc(s.cinema_name)}</b>《{esc(s.movie_title)}》<br>"
+        f'<span class="muted">{esc(s.date_label)}</span>'
+        f"{sub_tags(s)}</td>"
+        f"<td>{badge(SubscriptionService._status_cn(s.status), s.status)}</td>"
+        f'<td class="nowrap" title="{esc(s.created_at[:16].replace("T", " "))}">'
+        f"{esc(short_time(s.created_at))}</td>"
+        f"<td>{sub_actions(s)}</td></tr>"
         for s in stats["recent_subscriptions"]) or \
-        '<tr><td colspan="4">暂无订阅</td></tr>'
+        '<tr><td colspan="5" class="empty-cell">暂无订阅</td></tr>'
+
+    kind_cn = {"notify": "开票通知", "release": "定档告知",
+               "alert": "数据源告警", "recovery": "数据源恢复"}
     notif_rows = "".join(
-        f"<tr><td>{esc(n['created_at'][:16].replace('T', ' '))}</td>"
-        f"<td>{esc(n['kind'])}</td><td>{esc(n['status'])}</td>"
+        f'<tr><td class="nowrap" title="{esc(n["created_at"][:16].replace("T", " "))}">'
+        f"{esc(short_time(n['created_at']))}</td>"
+        f'<td class="nowrap">{badge(kind_cn.get(n["kind"], n["kind"]), "info")}</td>'
+        f'<td class="nowrap">{badge("成功" if n["status"] == "ok" else "失败", "ok" if n["status"] == "ok" else "err")}</td>'
         f"<td>{esc(SubscriptionService.mask_email(n['email']))}<br>"
-        f"{esc(n['detail'][:80])}</td></tr>"
+        f'<span class="muted">{esc(n["detail"][:100])}</span></td></tr>'
         for n in stats["recent_notifications"]) or \
-        '<tr><td colspan="4">暂无通知记录</td></tr>'
+        '<tr><td colspan="4" class="empty-cell">暂无通知记录</td></tr>'
+
+    def health_badge(h) -> str:
+        fails = h["consecutive_failures"]
+        if not fails:
+            return badge("正常", "ok")
+        if h["alerted"]:
+            return badge(f"连续失败 {fails} 轮 · 已告警", "err")
+        return badge(f"连续失败 {fails} 轮", "warn")
+
     health_rows = "".join(
-        f"<tr><td>{esc(h['label'] or h['provider'])}<br>"
-        f"{esc(h['provider'])}:{esc(h['cinema_id'])}</td>"
-        f"<td>{h['consecutive_failures']}</td>"
-        f"<td>{esc((h['last_checked_at'] or '')[:16].replace('T', ' '))}"
-        f"<br>{esc(h['last_error'][:80])}</td></tr>"
-        for h in stats["source_health"]) or \
-        '<tr><td colspan="3">暂无轮询记录</td></tr>'
+        f"<tr><td><b>{esc(h['label'] or h['provider'])}</b><br>"
+        f'<span class="muted">{esc(h["provider"])}:'
+        f"{esc(h['cinema_id'])}</span></td>"
+        f"<td>{health_badge(h)}</td>"
+        f'<td class="nowrap">{esc(short_time(h["last_checked_at"]))}'
+        f'<br><span class="muted">最近成功 '
+        f"{esc(short_time(h['last_success_at'])) or '—'}</span></td>"
+        f'<td><span class="err-text">{esc(h["last_error"][:100])}</span>'
+        "</td></tr>"
+        for h in health) or \
+        '<tr><td colspan="4" class="empty-cell">暂无轮询记录</td></tr>'
+
+    def dep_row(d) -> str:
+        degraded = d["state"] != "正常"
+        state_badge = badge(d["state"], "warn" if degraded else "ok")
+        last = ""
+        if d.get("last_fallback_at"):
+            last = (f'<br><span class="muted">最近备用：'
+                    f'{esc(d["last_fallback"])} · '
+                    f'{esc(short_time(d["last_fallback_at"]))}'
+                    f'（24h 内 {d["fallback_count_24h"]} 次）</span>')
+        return (f"<tr><td><b>{esc(d['feature'])}</b></td>"
+                f"<td>{esc(d['primary'])}<br>"
+                f'<span class="muted">备用：{esc(d["fallback"])}'
+                f"</span></td>"
+                f'<td class="nowrap">{state_badge}</td>'
+                f"<td>{esc(d['detail'])}{last}</td></tr>")
+
+    dep_rows = "".join(
+        dep_row(d) for d in stats.get("dependencies") or []) or \
+        '<tr><td colspan="4" class="empty-cell">暂无依赖状态</td></tr>'
+
+    pair_rows = "".join(
+        f"<tr><td>{esc(SubscriptionService.mask_email(p['email']))}</td>"
+        f"<td><code>{esc(p['invite_hash'][:8])}…</code></td>"
+        f'<td class="nowrap">{esc(short_time(p["verified_at"]))}</td>'
+        f'<td class="nowrap">{esc(short_time(p["last_used_at"]))}'
+        "</td></tr>"
+        for p in stats.get("verified_pairs") or []) or \
+        '<tr><td colspan="4" class="empty-cell">暂无已验证配对</td></tr>'
+
+    analysis = stats.get("observation_analysis") or {}
+    if not analysis.get("valid"):
+        analysis_html = (
+            f'<p class="hint">已收集 {analysis.get("total", 0)} 条'
+            "放票观测，尚无完整区间样本（开票前查过未开票、"
+            "后查到可购）。样本积累后这里会显示各影院平均提前"
+            "天数、常见放票时刻与哪条源先放。</p>")
+    else:
+        cinema_rows = "".join(
+            f"<tr><td><b>{esc(c['cinema'])}</b></td>"
+            f"<td>{c['samples']}</td>"
+            f"<td>{c['avg_lead_days']} 天</td>"
+            f"<td>{c['common_hour']}:00 前后</td></tr>"
+            for c in analysis["cinemas"])
+        first = "、".join(
+            f"{esc(name)} {count} 次"
+            for name, count in analysis["first_source"])
+        analysis_html = (
+            f'<p class="hint">完整区间样本 {analysis["valid"]} 条'
+            f'（观测共 {analysis["total"]} 条）；先放票的源：'
+            f"{first}。样本少时仅供参考。</p>"
+            '<div class="table-wrap"><table class="admin">'
+            "<tr><th>影院</th><th>样本</th><th>平均提前</th>"
+            f"<th>常见放票时刻</th></tr>{cinema_rows}</table></div>")
+
     now = stats.get("now")
     token_field = (f'<input type="hidden" name="token" '
                    f'value="{esc(token)}">')
+
+    def usage_cell(inv) -> str:
+        if not inv.max_uses:
+            return f"{inv.used_count} / 不限"
+        pct = min(100, round(inv.used_count * 100 / inv.max_uses))
+        return (f"{inv.used_count} / {inv.max_uses}"
+                f'<span class="usage-bar"><span style="width:{pct}%">'
+                "</span></span>")
+
+    invite_status_cls = {"有效": "ok", "已吊销": "err",
+                         "已过期": "warn", "已用完": "warn"}
     invite_rows = ""
     for code in stats.get("config_invite_codes") or []:
         invite_rows += (
-            f"<tr><td><code>{esc(code)}</code></td>"
-            "<td>配置文件主码，不限量</td><td>—</td><td>不过期</td>"
-            "<td>有效</td><td>—</td><td></td></tr>")
+            f'<tr><td><code>{esc(code)}</code> '
+            f'{badge("主码", "info")}</td>'
+            "<td>配置文件</td><td>不限量</td><td>不过期</td>"
+            f"<td>{badge('有效', 'ok')}</td><td>—</td><td></td></tr>")
     for inv in stats.get("invite_codes") or []:
         status = inv.status_label(now) if now else ""
         action = "restore" if inv.revoked else "revoke"
         action_label = "恢复" if inv.revoked else "吊销"
         action_class = "ghost small" if inv.revoked else "cancel small"
         invite_rows += (
-            f"<tr><td><code>{esc(inv.code)}</code></td>"
+            f'<tr><td><code>{esc(inv.code)}</code> '
+            f'<button type="button" class="copy-btn" '
+            f'data-copy="{esc(inv.code)}">复制</button></td>'
             f"<td>{esc(inv.label) or '—'}</td>"
-            f"<td>{esc(inv.usage_label)}</td>"
+            f"<td>{usage_cell(inv)}</td>"
             f"<td>{esc(inv.expires_at[:10]) or '不过期'}</td>"
-            f"<td>{esc(status)}</td>"
-            f"<td>{esc(inv.last_used_at[:16].replace('T', ' ')) or '—'}</td>"
-            f'<td><form method="post" action="/admin/invites/{action}">'
-            f"{token_field}"
+            f"<td>{badge(status, invite_status_cls.get(status, ''))}</td>"
+            f'<td class="nowrap">{esc(short_time(inv.last_used_at)) or "—"}</td>'
+            f'<td><form method="post" action="/admin/invites/{action}"'
+            + (' onsubmit="return confirm('
+               "'确定吊销这个邀请码？吊销后该码不能再提交订阅')\">"
+               if action == "revoke" else ">")
+            + f"{token_field}"
             f'<input type="hidden" name="code" value="{esc(inv.code)}">'
             f'<button type="submit" class="{action_class}">'
             f"{action_label}</button></form></td></tr>")
     if not invite_rows:
-        invite_rows = '<tr><td colspan="7">暂无邀请码</td></tr>'
-    notice_html = (f'<p class="notice">{esc(notice)}</p>'
+        invite_rows = ('<tr><td colspan="7" class="empty-cell">'
+                       "暂无邀请码</td></tr>")
+
+    def trend_chart(daily: list) -> str:
+        """近 14 天新订阅/通知成功/通知失败分组柱状图（内联 SVG）。"""
+        if not daily:
+            return ""
+        series = [("subs", "新订阅", "#2563eb"),
+                  ("notif_ok", "通知成功", "#2ea86a"),
+                  ("notif_err", "通知失败", "#c62f3b")]
+        peak = max((d[key] for d in daily for key, _, _ in series),
+                   default=0)
+        legend = "".join(
+            f'<span class="legend-item"><span class="swatch" '
+            f'style="background:{color}"></span>{label}</span>'
+            for _, label, color in series)
+        if not peak:
+            return (f'<div class="chart-legend">{legend}</div>'
+                    '<p class="hint">近 14 天暂无新订阅与通知记录。</p>')
+        width, height = 720, 190
+        pad_l, pad_r, pad_t, pad_b = 34, 8, 14, 26
+        plot_w = width - pad_l - pad_r
+        plot_h = height - pad_t - pad_b
+        # 纵轴刻度取整到 1/2/5 步进
+        step = 1
+        while peak / step > 4:
+            step *= 2 if step % 5 else 5 // 2
+            if step > peak:
+                break
+        top = step * -(-peak // step)
+        parts = [f'<svg viewBox="0 0 {width} {height}" '
+                 'class="trend-chart" role="img" '
+                 'aria-label="近 14 天新订阅与通知趋势">']
+        for value in range(0, top + 1, step):
+            y = pad_t + plot_h - plot_h * value / top
+            parts.append(
+                f'<line x1="{pad_l}" y1="{y:.1f}" x2="{width - pad_r}" '
+                f'y2="{y:.1f}" class="grid-line"/>'
+                f'<text x="{pad_l - 6}" y="{y + 4:.1f}" '
+                f'class="axis-text" text-anchor="end">{value}</text>')
+        slot = plot_w / len(daily)
+        bar_w = min(12, slot / (len(series) + 1))
+        for i, day in enumerate(daily):
+            cx = pad_l + slot * i + slot / 2
+            x = cx - bar_w * len(series) / 2
+            for key, label, color in series:
+                value = day[key]
+                if value:
+                    h = plot_h * value / top
+                    parts.append(
+                        f'<rect x="{x:.1f}" y="{pad_t + plot_h - h:.1f}" '
+                        f'width="{bar_w - 1:.1f}" height="{h:.1f}" '
+                        f'rx="2" fill="{color}">'
+                        f"<title>{day['date']} {label} {value}</title>"
+                        "</rect>")
+                x += bar_w
+            if i % 2 == 0 or i == len(daily) - 1:
+                parts.append(
+                    f'<text x="{cx:.1f}" y="{height - 8}" '
+                    f'class="axis-text" text-anchor="middle">'
+                    f"{day['date'][5:]}</text>")
+        parts.append("</svg>")
+        return (f'<div class="chart-legend">{legend}</div>'
+                + "".join(parts))
+
+    notice_html = (f'<div class="banner ok">{esc(notice)}</div>'
                    if notice else "")
+    updated = (now.strftime("%m-%d %H:%M") if now else "")
+    refresh = (f'<a class="edit-link" href="/admin?token='
+               f'{quote(token)}">刷新</a>' if token else "")
     return f"""<!DOCTYPE html><html lang="zh-CN"><head>
 {_head("管理统计 · Matinee", noindex=True)}</head>
-<body><main class="card" style="max-width:760px">
-<h1>Matinee 管理统计</h1>
-{notice_html}
+<body><main class="card admin-card">
+<div class="admin-head"><div><h1>Matinee 管理</h1>
+<p class="sub">订阅统计 · 邀请码 · 数据源状态
+{f"· 更新于 {updated}" if updated else ""}</p></div>{refresh}</div>
+{notice_html}{banner}
 <div class="stat-grid">{stat_html}</div>
-<h2>邀请码管理</h2>
+
+<section class="panel"><h2>近 14 天趋势</h2>
+{trend_chart(stats.get("daily") or [])}</section>
+
+<section class="panel"><h2>功能依赖状态</h2>
+<p class="hint">各功能主依赖的实时状态：主依赖异常时显示「降级中」
+并说明当前备用路径；最近备用为实际启用过的记录。</p>
+<div class="table-wrap"><table class="admin wide"><tr><th>功能</th>
+<th>主依赖 / 备用</th><th>状态</th><th>说明</th></tr>
+{dep_rows}</table></div></section>
+
+<section class="panel"><h2>邀请码管理</h2>
 <p class="hint">一人一码发给受邀用户：用量只在订阅成功提交时 +1
 （查询链接申请不计数），达到上限/过期/吊销后该码不能再提交订阅。
 配置文件主码不限量、不可吊销（改 web.json 移除）。</p>
-<table class="admin"><tr><th>邀请码</th><th>备注</th><th>用量</th>
-<th>过期</th><th>状态</th><th>最后使用</th><th></th></tr>{invite_rows}</table>
+<div class="table-wrap"><table class="admin wide"><tr><th>邀请码</th>
+<th>备注</th><th>用量</th><th>过期</th><th>状态</th><th>最后使用</th>
+<th></th></tr>{invite_rows}</table></div>
 <form method="post" action="/admin/invites" class="invite-form">
 {token_field}
 <div><label>备注（如用户姓名）</label>
@@ -715,19 +965,50 @@ def render_admin_page(stats: dict, token: str = "",
 <div><label>有效天数 <span class="opt">（可空=不过期）</span></label>
 <input name="days" inputmode="numeric" placeholder="如 30"></div>
 <button type="submit">新建邀请码</button>
-</form>
-<h2>最近 20 条订阅</h2>
-<table class="admin"><tr><th>邮箱</th><th>影院/电影/日期</th>
-<th>状态</th><th>创建时间</th></tr>{sub_rows}</table>
-<h2>最近通知记录</h2>
-<table class="admin"><tr><th>时间</th><th>类型</th><th>结果</th>
-<th>收件人/摘要</th></tr>{notif_rows}</table>
-<h2>数据源轮询状态</h2>
-<table class="admin"><tr><th>数据源</th><th>连续失败</th>
-<th>最近检查/错误</th></tr>{health_rows}</table>
-<footer>Powered by <a href="https://github.com/jeblove/matinee" target="_blank" rel="noopener">Matinee</a> v{__version__}</footer>
-</main></body></html>"""
+</form></section>
 
+<section class="panel"><h2>最近订阅
+<span class="count">最近 {len(stats["recent_subscriptions"])} 条</span></h2>
+<div class="table-wrap"><table class="admin wide"><tr><th>邮箱</th>
+<th>影院 / 电影 / 日期</th><th>状态</th><th>创建时间</th><th>操作</th></tr>
+{sub_rows}</table></div></section>
+
+<section class="panel"><h2>最近通知记录</h2>
+<div class="table-wrap"><table class="admin"><tr><th>时间</th>
+<th>类型</th><th>结果</th><th>收件人 / 摘要</th></tr>
+{notif_rows}</table></div></section>
+
+<section class="panel"><h2>放票规律（观测统计）</h2>
+{analysis_html}</section>
+
+<section class="panel"><h2>已验证配对（免验证）</h2>
+<p class="hint">邀请码+邮箱验证过一次后，180 天内再订免验证
+（每次使用刷新）。邀请码只存哈希，下方为哈希前 8 位。</p>
+<div class="table-wrap"><table class="admin"><tr><th>邮箱</th>
+<th>邀请码哈希</th><th>首次验证</th><th>最近使用</th></tr>
+{pair_rows}</table></div></section>
+
+<section class="panel"><h2>数据源状态</h2>
+<p class="hint">场次数据源与猫眼搜索接口的健康状态；连续失败达
+阈值会发告警邮件到管理员邮箱，恢复后再发恢复通知。
+已收集 {stats.get("observations", 0)} 条放票观测
+（有订阅盯的影院/电影/日期组合的首次开票时刻）。</p>
+<div class="table-wrap"><table class="admin wide"><tr><th>数据源</th>
+<th>状态</th><th>最近检查</th><th>最近错误</th></tr>
+{health_rows}</table></div></section>
+
+<footer>Powered by <a href="https://github.com/jeblove/matinee" target="_blank" rel="noopener">Matinee</a> v{__version__}</footer>
+</main>
+<script>
+document.querySelectorAll('.copy-btn').forEach(b=>{{
+  b.onclick=async()=>{{
+    try{{await navigator.clipboard.writeText(b.dataset.copy);
+      b.textContent='已复制';}}
+    catch(e){{b.textContent='复制失败';}}
+    setTimeout(()=>{{b.textContent='复制';}},1500);
+  }};
+}});
+</script></body></html>"""
 
 _CSS = """
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC",
@@ -783,9 +1064,13 @@ padding:14px 16px;margin:12px 0}
 align-items:flex-start}
 .sub-item .title{font-size:16px;font-weight:600;line-height:1.5}
 .badge{flex:none;font-size:12px;padding:3px 10px;border-radius:999px;
-background:#24314d;color:#c4cee2}
-.badge.active{background:#123524;color:#8fe3b0}
-.badge.pending{background:#3a2f10;color:#ffd479}
+background:#24314d;color:#c4cee2;white-space:nowrap}
+.badge.active,.badge.ok{background:#123524;color:#8fe3b0}
+.badge.pending,.badge.warn{background:#3a2f10;color:#ffd479}
+.badge.err{background:#3d1620;color:#ff9aa8}
+.badge.info{background:#16283d;color:#7db4ff}
+.badge.done{background:#16283d;color:#7db4ff}
+.badge.cancelled,.badge.expired{background:#232b3d;color:#7c8aa5}
 .sub-item dl{margin:10px 0 0;font-size:14px;line-height:1.7}
 .sub-item dt{float:left;color:#7c8aa5;margin-right:8px}
 .sub-item dd{margin:0;color:#e8ecf4}
@@ -822,16 +1107,60 @@ background:#0f1626;border:1px solid #2c3a57;border-radius:10px;
 padding:11px 14px;white-space:nowrap}
 .captcha-row input{flex:1;min-width:0}
 #onsale_hint{color:#8fe3b0}
+.admin-card{max-width:1020px}
+.admin-head{display:flex;justify-content:space-between;gap:12px;
+align-items:flex-start}
+.admin-head .sub{margin-bottom:0}
+.banner{margin:14px 0 0;padding:12px 14px;border-radius:10px;
+font-size:14px;line-height:1.6}
+.banner.ok{background:#123524;color:#8fe3b0}
+.banner.err{background:#3d1620;color:#ff9aa8}
+.panel{background:#121a2b;border:1px solid #26314a;border-radius:14px;
+padding:18px;margin-top:18px}
+.panel h2{margin:0 0 4px;padding-top:0;border-top:0}
+.panel h2 .count{font-size:12px;color:#7c8aa5;font-weight:400;
+margin-left:6px}
+.table-wrap{overflow-x:auto;margin:10px -4px 0;padding:0 4px}
 table.admin{width:100%;border-collapse:collapse;font-size:13px;
-margin:10px 0 4px}
-table.admin th,table.admin td{text-align:left;padding:7px 8px;
-border-bottom:1px solid #26314a;vertical-align:top;line-height:1.5}
-table.admin th{color:#7c8aa5;font-weight:600;white-space:nowrap}
-.stat-grid{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+min-width:560px}
+table.admin.wide{min-width:720px}
+table.admin th,table.admin td{text-align:left;padding:9px 8px;
+border-bottom:1px solid #26314a;vertical-align:top;line-height:1.55}
+table.admin tbody tr:hover,table.admin tr:hover{background:#141d30}
+table.admin th{color:#7c8aa5;font-weight:600;white-space:nowrap;
+border-bottom:1px solid #2c3a57}
+table.admin .muted{color:#7c8aa5;font-size:12px}
+table.admin .nowrap{white-space:nowrap}
+table.admin .err-text{color:#ff9aa8;font-size:12px;word-break:break-all}
+table.admin .empty-cell{color:#7c8aa5;text-align:center;padding:18px 8px}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));
+gap:10px;margin:16px 0 2px}
 .stat-grid .stat{background:#0f1626;border:1px solid #2c3a57;
-border-radius:12px;padding:12px 16px;min-width:88px;text-align:center}
-.stat-grid .num{font-size:22px;font-weight:700}
-.stat-grid .lbl{font-size:12px;color:#7c8aa5;margin-top:2px}
+border-radius:12px;padding:14px 10px;text-align:center}
+.stat-grid .num{font-size:24px;font-weight:700;line-height:1.2}
+.stat-grid .stat.active .num{color:#8fe3b0}
+.stat-grid .stat.pending .num{color:#ffd479}
+.stat-grid .lbl{font-size:12px;color:#7c8aa5;margin-top:3px}
+.usage-bar{display:block;height:5px;border-radius:3px;background:#24314d;
+margin-top:5px;min-width:64px;overflow:hidden}
+.usage-bar span{display:block;height:100%;background:#2563eb;
+border-radius:3px}
+.copy-btn{width:auto;margin:0;padding:2px 8px;font-size:12px;
+font-weight:400;background:#24314d;color:#c4cee2;border-radius:6px;
+vertical-align:middle}
+.copy-btn:hover:not(:disabled){background:#2c3a57}
+.row-actions{display:flex;gap:6px;flex-wrap:wrap}
+.row-actions form{margin:0}
+button.small.danger{background:#3d1620;color:#ff9aa8;
+border:1px solid #7a2b3a}
+button.small.ghost{background:#24314d;color:#c4cee2}
+.chart-legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;
+color:#9aa7bf;margin:8px 0 2px}
+.legend-item{display:inline-flex;align-items:center;gap:6px}
+.swatch{width:10px;height:10px;border-radius:3px;display:inline-block}
+.trend-chart{width:100%;height:auto;display:block}
+.trend-chart .grid-line{stroke:#26314a;stroke-width:1}
+.trend-chart .axis-text{fill:#7c8aa5;font-size:11px}
 table.admin code{font-size:12px;color:#e8ecf4;word-break:break-all}
 table.admin form{margin:0}
 button.small{width:auto;margin-top:0;padding:6px 12px;font-size:13px}
@@ -1119,6 +1448,7 @@ const refreshOptions=()=>{{
     try{{
       const params=new URLSearchParams({{invite_code:invite,
         preset_cinema:preset,cinema_id:picked?picked.value:'',
+        cinema_provider:picked?(picked.dataset.provider||''):'',
         movie:movie,date:date}});
       const r=await fetch('/api/options?'+params);
       const d=await r.json();
@@ -1239,7 +1569,7 @@ $('movie').addEventListener('input',()=>{{
     }}catch(e){{
       if(seq===movieSeq)$('movie_hint').textContent=e.message+
         (currentMode()==='release_day'
-          ?'。上映首日订阅依赖电影搜索跟踪定档，请稍后再试'
+          ?'。可手动输入完整片名继续订阅，上映首日将按片名等待定档'
           :'。可手动输入完整片名继续订阅（指定日期模式）');
     }}
   }},400);
@@ -1301,6 +1631,7 @@ $('search').onclick=async()=>{{
     if(!d.cinemas.length){{$('cinemas').innerHTML='';syncClearButtons();return msg('没搜到，换个关键词或城市试试',false);}}
     $('cinemas').innerHTML=d.cinemas.map((c,i)=>
       `<label><input type="radio" name="cinema" value="${{c.id}}"
+        data-provider="${{c.provider||'maoyan'}}"
         data-name="${{c.name.replace(/"/g,'&quot;')}}" ${{i===0?'checked':''}}>
         <span>${{c.name}}<span class="addr">${{c.addr||''}}</span></span></label>`).join('');
     msg('选好影院后填下面信息提交',true);
@@ -1342,6 +1673,7 @@ function rememberForm(){{
       city_id:$('city_id').value.trim(),
       cinema_id:picked?picked.value:'',
       cinema_name:picked?picked.dataset.name:'',
+      cinema_provider:picked?(picked.dataset.provider||''):'',
       mode:currentMode(),
       include_preview:$('include_preview').checked,
       notify_mode:document.querySelector(
@@ -1371,6 +1703,7 @@ function rememberForm(){{
   }}else if(saved.cinema_id&&saved.cinema_name){{
     $('cinemas').innerHTML=
       `<label><input type="radio" name="cinema" value="${{esc(saved.cinema_id)}}"
+        data-provider="${{esc(saved.cinema_provider||'maoyan')}}"
         data-name="${{esc(saved.cinema_name)}}" checked>
         <span>${{esc(saved.cinema_name)}}</span></label>`;
   }}
@@ -1454,6 +1787,7 @@ $('f').onsubmit=async(e)=>{{
     invite_code:$('invite').value.trim(),email:$('email').value.trim(),
     preset_cinema:$('preset').value,
     cinema_id:picked?picked.value:'',cinema_name:picked?picked.dataset.name:'',
+    cinema_provider:picked?(picked.dataset.provider||''):'',
     city_id:$('city_id').value.trim()||$('city').value,
     movie_title:$('movie').value.trim(),movie_id:pickedMovieId,
     mode:currentMode(),include_preview:$('include_preview').checked?'1':'',

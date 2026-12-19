@@ -1224,7 +1224,7 @@ class AdminStatsTest(unittest.TestCase):
         from cinema_watcher.web.server import render_admin_page
         self.service.create_subscription(form(email="alice@example.com"))
         page = render_admin_page(self.service.admin_stats("s3cret-token"))
-        self.assertIn("a***@example.com", page)
+        self.assertIn("ali***e@example.com", page)
         self.assertNotIn("alice@example.com", page)
         self.assertIn('content="noindex, nofollow"', page)
 
@@ -1408,8 +1408,8 @@ class InviteCodeTest(unittest.TestCase):
         self.assertIn("邀请码管理", page)
         self.assertIn(inv.code, page)
         self.assertIn("阿强", page)
-        self.assertIn("0/3", page)
-        self.assertIn("配置文件主码，不限量", page)
+        self.assertIn("0 / 3", page)
+        self.assertIn("主码", page)
         self.assertIn('action="/admin/invites"', page)
         self.assertIn('action="/admin/invites/revoke"', page)
         self.service.admin_set_invite_revoked(
@@ -1668,13 +1668,16 @@ class ReleaseDaySubscriptionTest(unittest.TestCase):
                 mode="release_day", date="", date_to=""))
         self.assertIn("上映首日已过", str(ctx.exception))
 
-    def test_search_down_rejected_for_release_day(self):
-        # 没有猫眼 id 就没法跟踪定档，不能 fail-open
+    def test_search_down_degrades_to_title_waiting(self):
+        # 猫眼搜索故障时降级：按片名等待定档，不拒绝创建
         self.provider.movies_error = True
-        with self.assertRaises(WebError):
-            self.service.create_subscription(form(
-                movie_title="示例大片3", mode="release_day",
-                date="", date_to=""))
+        self.service._douban_coming = lambda: []
+        sub = self.service.create_subscription(form(
+            movie_title="示例大片3", mode="release_day",
+            date="", date_to=""))
+        stored = self.service.store.get(sub.id)
+        self.assertTrue(stored.waiting_release)
+        self.assertEqual(stored.movie_id, "")
 
     def test_release_date_change_syncs_target(self):
         self.provider.movies = [{
@@ -1996,3 +1999,312 @@ class RememberFormPageTest(unittest.TestCase):
         self.assertIn("localStorage", page)
         self.assertIn("增量通知", page)
         self.assertIn('name="notify_mode"', page)
+
+
+class AdminTrendChartTest(unittest.TestCase):
+    def test_daily_counts_and_chart_render(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mailer = FakeMailer()
+        provider = FakeProvider("maoyan", [show()])
+        service = make_service(
+            tmp.name, providers={"maoyan": provider}, mailer=mailer,
+            admin_token="s3cret-token")
+        sub = service.create_subscription(form())
+        service.verify(token_from(mailer.sent[-1], "verify"))
+        service.check_once()  # 产生一条开票通知
+        stats = service.admin_stats("s3cret-token")
+        self.assertEqual(len(stats["daily"]), 14)
+        today = stats["daily"][-1]
+        self.assertEqual(today["date"], "2026-12-12")
+        self.assertEqual(today["subs"], 1)
+        self.assertEqual(today["notif_ok"], 1)
+        from cinema_watcher.web.server import render_admin_page
+        page = render_admin_page(stats, "s3cret-token")
+        self.assertIn("近 14 天趋势", page)
+        self.assertIn("<svg", page)
+        self.assertIn("white-space:nowrap", page)
+
+
+class ReleaseObservationTest(unittest.TestCase):
+    """放票观测：有订阅才记，夹出实际放票时刻区间。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+        self.provider = FakeProvider("maoyan", [])
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_absent_then_on_sale_bounds_release_time(self):
+        sub = self.service.create_subscription(form())
+        self.service.verify(token_from(self.mailer.sent[-1], "verify"))
+        # 未放票轮询：记 absent
+        self.service.check_once()
+        obs = self.service.store.list_observations()
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["show_date"], "2026-12-21")
+        self.assertEqual(obs[0]["first_on_sale_at"], "")
+        self.assertTrue(obs[0]["last_not_on_sale_at"])
+        # 放票后：记 first_on_sale，last_not 不再被覆盖
+        self.provider.showtimes = [show()]
+        self.service.check_once()
+        obs = self.service.store.list_observations()
+        self.assertEqual(len(obs), 1)
+        self.assertTrue(obs[0]["first_present_at"])
+        self.assertTrue(obs[0]["first_on_sale_at"])
+        self.assertLessEqual(obs[0]["last_not_on_sale_at"],
+                             obs[0]["first_on_sale_at"])
+        # 订阅已 done，后续轮询不再新增观测组合
+        self.service.check_once()
+        self.assertEqual(self.service.store.count_observations(), 1)
+
+
+class MaoyanFallbackTest(unittest.TestCase):
+    """猫眼搜索/选项接口挂时的兜底：淘票票 openDay、豆瓣、排片推导。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mailer = FakeMailer()
+
+    def test_release_fallback_to_taopiaopiao_open_day(self):
+        maoyan = FakeProvider("maoyan", [], movies=[{
+            "id": "42", "name": "示例大片3", "release_date": "",
+            "versions": [], "status_label": "待定档"}])
+        tpp = FakeProvider("taopiaopiao", [])
+        tpp.fetch_release_date = lambda cid, title: "2026-12-31"
+        service = make_service(
+            self.tmp.name,
+            providers={"maoyan": maoyan, "jycinema": FakeProvider(
+                "jycinema", []), "taopiaopiao": tpp},
+            mailer=self.mailer)
+        service.config.preset_cinemas = [{
+            "name": "金逸示例店双线",
+            "sources": [
+                {"provider": "maoyan", "label": "猫眼",
+                 "cinema": {"id": "20001", "name": "金逸示例店"}},
+                {"provider": "taopiaopiao", "label": "淘票票",
+                 "cinema": {"id": "30001", "name": "金逸示例店"}},
+            ]}]
+        sub = service.create_subscription(form(
+            preset_cinema="金逸示例店双线", cinema_id="",
+            movie_title="示例大片3", movie_id="42",
+            mode="release_day", date="", date_to=""))
+        service.verify(token_from(self.mailer.sent[-1], "verify"))
+        maoyan.movies_error = True
+        service.check_once()
+        done = service.store.get(sub.id)
+        self.assertEqual(done.release_date, "2026-12-31")
+        self.assertEqual(done.date_from, "2026-12-31")
+
+    def test_options_fallback_derives_from_other_source(self):
+        maoyan = FakeProvider("maoyan", [], options_error=True)
+        jy = FakeProvider("jycinema", [show(
+            version="IMAX 2D", language="原版", hall_name="8号厅")])
+        service = make_service(
+            self.tmp.name,
+            providers={"maoyan": maoyan, "jycinema": jy},
+            mailer=self.mailer)
+        options = service.cinema_options(
+            "letmein", "金逸示例店双线", "", "复仇者联盟5",
+            "2026-12-21")
+        self.assertIn("IMAX 2D", options["versions"])
+        self.assertIn("原版", options["languages"])
+        self.assertTrue(options["has_showtimes"])
+
+    def test_douban_coming_parse(self):
+        service = make_service(
+            self.tmp.name, providers={"maoyan": FakeProvider(
+                "maoyan", [])}, mailer=self.mailer)
+        html = ("<table><tr><td>12月31日</td><td>"
+                '<a href="https://movie.douban.com/subject/1/" '
+                'title="示例大片3">示例大片3</a></td></tr>'
+                "<tr><td>1月5日</td><td>"
+                '<a href="https://movie.douban.com/subject/2/">'
+                "跨年片</a></td></tr></table>")
+        service._http = type("H", (), {
+            "request": lambda self, *a, **k: (200, html, {})})()
+        rows = service._douban_coming()
+        self.assertEqual(rows[0][0], "示例大片3")
+        self.assertEqual(rows[0][1].isoformat(), "2026-12-31")
+        self.assertEqual(rows[1][1].isoformat(), "2027-01-05")
+
+
+class CinemaSearchFallbackTest(unittest.TestCase):
+    def test_maoyan_down_falls_back_to_taopiaopiao(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        maoyan = FakeProvider("maoyan", [])
+        maoyan.search_cinemas = lambda kw, city: (_ for _ in ()).throw(
+            RuntimeError("maoyan down"))
+        tpp = FakeProvider("taopiaopiao", [])
+        tpp.search_cinemas = lambda kw, city, latitude="", longitude="": [
+            {"id": "30001", "nm": "金逸示例店", "addr": "示例路"}]
+        service = make_service(
+            tmp.name, providers={"maoyan": maoyan, "taopiaopiao": tpp},
+            mailer=FakeMailer())
+        results = service.search_cinemas("letmein", 20, "金逸")
+        self.assertEqual(results[0]["provider"], "taopiaopiao")
+        self.assertEqual(results[0]["id"], "30001")
+        # 提交时回传 provider，订阅源为淘票票单线
+        name, sources = service._resolve_cinema({
+            "cinema_id": "30001", "cinema_name": "金逸示例店",
+            "cinema_provider": "taopiaopiao"})
+        self.assertEqual([s["provider"] for s in sources],
+                         ["taopiaopiao"])
+
+
+class MovieSearchDegradationTest(unittest.TestCase):
+    """猫眼电影搜索挂时：下拉豆瓣兜底、上映首日按片名等待。"""
+
+    def test_release_day_create_waits_by_title_when_maoyan_down(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mailer = FakeMailer()
+        maoyan = FakeProvider("maoyan", [], movies_error=True)
+        service = make_service(
+            tmp.name, providers={"maoyan": maoyan,
+                                 "jycinema": FakeProvider(
+                                     "jycinema", [])},
+            mailer=mailer)
+        service._douban_coming = lambda: []
+        sub = service.create_subscription(form(
+            preset_cinema="金逸示例店双线", cinema_id="",
+            movie_title="示例大片3", movie_id="",
+            mode="release_day", date="", date_to=""))
+        service.verify(token_from(mailer.sent[-1], "verify"))
+        stored = service.store.get(sub.id)
+        self.assertEqual(stored.status, "active")
+        self.assertTrue(stored.waiting_release)
+        self.assertEqual(stored.movie_id, "")
+        # 猫眼恢复后刷新按片名命中并补 id/定档
+        maoyan.movies_error = False
+        maoyan.movies = [{"id": "42", "name": "示例大片3",
+                          "release_date": "2026-12-31",
+                          "versions": [], "status_label": "预售"}]
+        service.check_once()
+        stored = service.store.get(sub.id)
+        self.assertEqual(stored.movie_id, "42")
+        self.assertEqual(stored.release_date, "2026-12-31")
+        self.assertEqual(stored.date_from, "2026-12-31")
+
+    def test_movie_dropdown_falls_back_to_douban(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        maoyan = FakeProvider("maoyan", [], movies_error=True)
+        service = make_service(
+            tmp.name, providers={"maoyan": maoyan},
+            mailer=FakeMailer())
+        from datetime import date as _date
+        service._douban_coming = lambda: [
+            ("示例大片3", _date(2026, 12, 31)),
+            ("别的片", _date(2026, 12, 31))]
+        results = service.search_movies("letmein", "示例大片", 20)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["release_date"], "2026-12-31")
+
+
+class DependencyStatusTest(unittest.TestCase):
+    def test_admin_shows_degraded_and_last_fallback(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        maoyan = FakeProvider("maoyan", [], movies_error=True)
+        service = make_service(
+            tmp.name, providers={"maoyan": maoyan},
+            mailer=FakeMailer(), admin_token="s3cret-token")
+        from datetime import date as _date
+        service._douban_coming = lambda: [
+            ("示例大片3", _date(2026, 12, 31))]
+        # 触发一次豆瓣兜底，产生降级记录与搜索失败健康状态
+        service.search_movies("letmein", "示例大片", 20)
+        stats = service.admin_stats("s3cret-token")
+        deps = {d["feature"]: d for d in stats["dependencies"]}
+        movie_dep = deps["电影搜索/定档跟踪"]
+        self.assertEqual(movie_dep["state"], "降级中")
+        self.assertEqual(movie_dep["last_fallback"], "豆瓣即将上映列表")
+        self.assertEqual(movie_dep["fallback_count_24h"], 1)
+        from cinema_watcher.web.server import render_admin_page
+        page = render_admin_page(stats, "s3cret-token")
+        self.assertIn("功能依赖状态", page)
+        self.assertIn("降级中", page)
+        self.assertIn("最近备用：豆瓣即将上映列表", page)
+
+
+class AdminOpsAndRetentionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mailer = FakeMailer()
+        self.provider = FakeProvider("maoyan", [], movies=[{
+            "id": "42", "name": "示例大片3", "release_date": "",
+            "versions": [], "status_label": "待定档"}])
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer, admin_token="s3cret-token")
+
+    def test_waiting_reminder_sent_once_after_30_days(self):
+        sub = self.service.create_subscription(form(
+            movie_title="示例大片3", movie_id="42",
+            mode="release_day", date="", date_to=""))
+        self.service.verify(token_from(self.mailer.sent[-1], "verify"))
+        # 把创建时间改到 31 天前
+        old = (NOW - timedelta(days=31)).isoformat()
+        with self.service.store._lock:
+            self.service.store._conn.execute(
+                "UPDATE subscriptions SET created_at=? WHERE id=?",
+                (old, sub.id))
+            self.service.store._conn.commit()
+        sent_before = len(self.mailer.sent)
+        self.service.check_once()
+        self.assertEqual(len(self.mailer.sent), sent_before + 1)
+        self.assertIn("仍在等待定档", self.mailer.sent[-1]["subject"])
+        self.service.check_once()  # 只发一次
+        self.assertEqual(len(self.mailer.sent), sent_before + 1)
+
+    def test_admin_cancel_and_resend_verify(self):
+        sub = self.service.create_subscription(
+            form(movie_title="示例大片3"))
+        self.service.admin_resend_verify("s3cret-token", sub.id)
+        self.assertIn("请确认您的订阅", self.mailer.sent[-1]["subject"])
+        cancelled = self.service.admin_cancel_subscription(
+            "s3cret-token", sub.id)
+        self.assertEqual(cancelled.status, "cancelled")
+        with self.assertRaises(WebError):
+            self.service.admin_cancel_subscription("wrong", sub.id)
+
+    def test_retention_purges_old_finished_only(self):
+        sub = self.service.create_subscription(
+            form(movie_title="示例大片3"))
+        self.service.verify(token_from(self.mailer.sent[-1], "verify"))
+        self.service.store.update(sub.id, status="done")
+        old = (NOW - timedelta(days=400)).isoformat()
+        with self.service.store._lock:
+            self.service.store._conn.execute(
+                "UPDATE subscriptions SET created_at=? WHERE id=?",
+                (old, sub.id))
+            self.service.store._conn.commit()
+        self.service.check_once()
+        self.assertIsNone(self.service.store.get(sub.id))
+
+    def test_observation_analysis(self):
+        store = self.service.store
+        for provider, hour in (("maoyan", 10), ("taopiaopiao", 11)):
+            store.record_observation(
+                provider=provider, cinema_id="1",
+                cinema_name="示例影城", movie_title="示例大片3",
+                show_date="2026-12-31", state="absent",
+                now=datetime(2026, 12, 20, 9, tzinfo=TZ))
+            store.record_observation(
+                provider=provider, cinema_id="1",
+                cinema_name="示例影城", movie_title="示例大片3",
+                show_date="2026-12-31", state="on_sale",
+                now=datetime(2026, 12, 24, hour, tzinfo=TZ))
+        analysis = self.service._observation_analysis()
+        self.assertEqual(analysis["valid"], 2)
+        self.assertEqual(analysis["cinemas"][0]["avg_lead_days"], 7.0)
+        self.assertEqual(analysis["first_source"][0][0], "maoyan")

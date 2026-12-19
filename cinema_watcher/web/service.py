@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 from ..config import MovieFilter, Source, Watch
 from ..http_client import HttpClient
-from ..matching import showtime_matches
+from ..matching import normalize, showtime_matches
 from ..merging import canonical_key, merge_showtimes
 from ..models import Showtime, ShowtimeStatus
 from ..providers import get_provider
@@ -82,6 +82,8 @@ class SubscriptionService:
         # 上映首日定档查询节流：猫眼电影 id（无 id 时片名）-> 上次
         # 查询时间。定档通常提前数月公布，不必每轮盯盘都查猫眼搜索
         self._release_checked: dict[str, datetime] = {}
+        # 豆瓣即将上映页缓存（猫眼搜索挂时的定档兜底）：(时刻, 行列表)
+        self._douban_coming_cache: tuple[datetime, list] | None = None
 
     def now(self) -> datetime:
         return self._now_fn()
@@ -128,11 +130,44 @@ class SubscriptionService:
             results = search(keyword, city_id)
         except Exception as e:  # noqa: BLE001
             self._record_maoyan_api(ok=False, error=str(e))
+            fallback = self._search_cinemas_fallback(keyword, city_id)
+            if fallback is not None:
+                return fallback
             raise WebError(f"影院搜索失败: {e}", 502) from e
         self._record_maoyan_api(ok=True)
         return [{"id": str(r.get("id")), "name": r.get("nm") or "",
-                 "addr": r.get("addr") or ""}
+                 "addr": r.get("addr") or "", "provider": "maoyan"}
                 for r in results[:20] if r.get("id")]
+
+    def _search_cinemas_fallback(self, keyword: str,
+                                 city_id: int) -> list[dict] | None:
+        """猫眼影院搜索挂时用淘票票 searchCinemas 兜底。
+
+        结果带 provider=taopiaopiao，前端提交时回传，订阅源
+        直接建淘票票单线（猫眼恢复后新订阅仍自动补双线）。
+        城市不在映射表或淘票票也失败返回 None。
+        """
+        mapping = MAOYAN_CITY_TAOPIAOPIAO.get(city_id)
+        if not mapping:
+            return None
+        city_code, lat, lon = mapping
+        try:
+            search = getattr(self._provider("taopiaopiao"),
+                             "search_cinemas", None)
+            if search is None:
+                return None
+            results = search(keyword, city_code, latitude=lat,
+                             longitude=lon)
+        except Exception as e:  # noqa: BLE001
+            log.warning("淘票票影院搜索兜底失败 %r: %s", keyword, e)
+            return None
+        log.info("影院搜索兜底命中（淘票票）%r -> %d 条",
+                 keyword, len(results or []))
+        self._log_fallback("影院搜索", "淘票票 searchCinemas")
+        return [{"id": str(r.get("id")), "name": r.get("nm") or "",
+                 "addr": r.get("addr") or "",
+                 "provider": "taopiaopiao"}
+                for r in (results or [])[:20] if r.get("id")]
 
     # ---- 电影搜索（猫眼，只含热映/预售/即将上映）----
     def _maoyan_search_movies(self, keyword: str, city_id: int,
@@ -171,13 +206,38 @@ class SubscriptionService:
         except WebError:
             raise
         except Exception as e:  # noqa: BLE001
+            fallback = self._search_movies_fallback(keyword)
+            if fallback:
+                return fallback
             raise WebError(f"电影搜索失败: {e}", 502) from e
         return results[:20]
+
+    def _search_movies_fallback(self, keyword: str) -> list[dict]:
+        """猫眼电影搜索挂时，用豆瓣即将上映列表兜底下拉。
+
+        只有近期待上映片（实测约两周），无猫眼 id：上映首日
+        订阅按片名跟踪，猫眼恢复后刷新时自动补 id。
+        """
+        try:
+            rows = self._douban_coming()
+        except Exception as e:  # noqa: BLE001
+            log.warning("豆瓣电影搜索兜底失败 %r: %s", keyword, e)
+            return []
+        wanted = normalize(keyword)
+        hits = [1 for name, _ in rows if wanted in normalize(name)]
+        if hits:
+            self._log_fallback("电影搜索/定档跟踪", "豆瓣即将上映列表")
+        return [{"id": "", "name": name,
+                 "release_date": release.isoformat(),
+                 "versions": [], "status_label": "即将上映"}
+                for name, release in rows
+                if wanted in normalize(name)][:20]
 
     # ---- 真实排片选项（版本/语言下拉限定为该影院真实值）----
     def cinema_options(self, invite_code: str, preset_cinema: str,
                        cinema_id: Any, movie_title: str,
-                       date_str: str = "") -> dict:
+                       date_str: str = "",
+                       cinema_provider: str = "") -> dict:
         """某影院某片真实排片的版本/语言可选值（日期可选）。
 
         预置影院从 preset_cinemas 按 name 找 provider=maoyan 的
@@ -198,6 +258,15 @@ class SubscriptionService:
                 datetime.strptime(date_str, "%Y-%m-%d")
             except ValueError:
                 raise WebError("日期格式应为 YYYY-MM-DD") from None
+        if (cinema_provider or "").strip() == "taopiaopiao" and \
+                str(cinema_id or "").strip().isdigit():
+            derived = self._options_from_source(
+                {"provider": "taopiaopiao",
+                 "cinema_id": str(cinema_id).strip(),
+                 "cinema_name": "", "provider_options": {},
+                 "label": "淘票票"}, movie_title, date_str)
+            if derived is not None:
+                return derived
         maoyan_id = self._resolve_maoyan_cinema_id(
             (preset_cinema or "").strip(), cinema_id)
         empty = {"versions": [], "languages": [], "halls": [],
@@ -214,6 +283,12 @@ class SubscriptionService:
             options = fetch(maoyan_id, movie_title, date_str) or {}
         except Exception as e:  # noqa: BLE001
             self._record_maoyan_api(ok=False, error=str(e))
+            fallback = self._options_fallback(
+                preset_cinema, movie_title, date_str)
+            if fallback is not None:
+                self._log_fallback("版本/语言选项",
+                                   "官网/淘票票排片推导")
+                return fallback
             raise WebError(f"排片查询失败: {e}", 502) from e
         self._record_maoyan_api(ok=True)
         versions = [str(v) for v in options.get("versions") or [] if v]
@@ -231,6 +306,92 @@ class SubscriptionService:
                 "halls": halls, "has_showtimes": scope != "none",
                 "scope": scope,
                 "earliest_date": earliest.isoformat() if earliest else ""}
+
+    def _options_fallback(self, preset_cinema: str,
+                          movie_title: str,
+                          date_str: str) -> dict | None:
+        """猫眼排片选项接口挂时，从预置影院其他数据源的排片
+        推导版本/语言/影厅（各源排片都带这些字段）。
+
+        自搜影院没有其他源 id，无法兜底返回 None。
+        """
+        preset = next((c for c in self.config.preset_cinemas
+                       if c.get("name") == (preset_cinema or "").strip()),
+                      None)
+        if not preset:
+            return None
+        merged = None
+        for raw in preset.get("sources") or []:
+            if raw.get("provider") == "maoyan":
+                continue
+            cinema = raw.get("cinema") or {}
+            src = {"provider": raw["provider"],
+                   "cinema_id": str(cinema.get("id") or ""),
+                   "cinema_name": cinema.get("name", ""),
+                   "provider_options": raw.get("provider_options")
+                   or {},
+                   "label": raw.get("label", "")}
+            derived = self._options_from_source(
+                src, movie_title, date_str)
+            if derived is None:
+                continue
+            if merged is None:
+                merged = derived
+                continue
+            for key in ("versions", "languages", "halls"):
+                for value in derived[key]:
+                    if value not in merged[key]:
+                        merged[key].append(value)
+            if derived["earliest_date"] and (
+                    not merged["earliest_date"] or
+                    derived["earliest_date"] < merged["earliest_date"]):
+                merged["earliest_date"] = derived["earliest_date"]
+            merged["has_showtimes"] = (merged["has_showtimes"]
+                                       or derived["has_showtimes"])
+            if merged["has_showtimes"]:
+                merged["scope"] = "date" if date_str else "cinema"
+        return merged
+
+    def _options_from_source(self, src: dict, movie_title: str,
+                             date_str: str) -> dict | None:
+        """从单个数据源未来 14 天排片推导版本/语言/影厅选项。"""
+        today = self.now().date()
+        start = self._parse_date(date_str) or today
+        dummy = Subscription(
+            email="", sources=[], cinema_name="",
+            movie_title=movie_title,
+            date=start.isoformat(),
+            date_from=start.isoformat(),
+            date_to=(start + timedelta(days=13)).isoformat())
+        shows = self._fetch_source(src, [dummy])
+        if shows is None:
+            return None
+        wanted = normalize(movie_title)
+        versions: list[str] = []
+        languages: list[str] = []
+        halls: list[str] = []
+        earliest: date | None = None
+        for show in shows:
+            title = normalize(show.movie_title)
+            if wanted not in title and title not in wanted:
+                continue
+            for bucket, value in (
+                    (versions, show.version),
+                    (languages, show.language),
+                    (halls, show.hall_name)):
+                if value and value not in bucket:
+                    bucket.append(value)
+            day = show.start_time.date()
+            if earliest is None or day < earliest:
+                earliest = day
+        if earliest is None:
+            return {"versions": [], "languages": [], "halls": [],
+                    "has_showtimes": False, "scope": "none",
+                    "earliest_date": ""}
+        return {"versions": versions, "languages": languages,
+                "halls": halls, "has_showtimes": True,
+                "scope": "date" if date_str else "cinema",
+                "earliest_date": earliest.isoformat()}
 
     @staticmethod
     def _parse_date(value: Any) -> date | None:
@@ -487,9 +648,23 @@ class SubscriptionService:
 
         if mode == "release_day":
             if matched_movie is None and not movie_id:
-                raise WebError(
-                    "暂时查不到这部电影的上映信息，"
-                    "请稍后再试或改用指定日期订阅", 502)
+                # 猫眼搜索故障（fail-open 返回 None）时降级：先试
+                # 兜底链拿上映日，拿不到就按片名等待定档——轮询
+                # 刷新按片名匹配，猫眼恢复后自动补 id 跟踪。
+                # 片名填错的风险由用户承担（下拉不可用时手动输入）。
+                probe = Subscription(
+                    email="", sources=sources,
+                    cinema_name=cinema_name,
+                    movie_title=movie_title)
+                release = self._fallback_release_date(
+                    [probe], movie_title)
+                log.info("上映首日降级创建《%s》：猫眼搜索不可用，"
+                         "兜底上映日 %s", movie_title,
+                         release.isoformat() if release else "待定档")
+                self._log_fallback(
+                    "电影搜索/定档跟踪",
+                    "按片名等待定档" if release is None
+                    else "兜底链上映日")
             if release is not None and release < today:
                 raise WebError(
                     f"《{movie_title}》已于 {release.isoformat()} 上映，"
@@ -654,6 +829,14 @@ class SubscriptionService:
         cinema_name = str(form.get("cinema_name", "")).strip()
         if not cinema_id.isdigit() or not cinema_name:
             raise WebError("请先搜索并选择影院")
+        if str(form.get("cinema_provider", "")).strip() == \
+                "taopiaopiao":
+            # 猫眼搜索故障时经淘票票搜到的影院：淘票票单线订阅
+            return cinema_name, [{
+                "provider": "taopiaopiao", "label": "淘票票",
+                "cinema_id": cinema_id, "cinema_name": cinema_name,
+                "provider_options": {},
+            }]
         sources = [{
             "provider": "maoyan", "label": "猫眼",
             "cinema_id": cinema_id, "cinema_name": cinema_name,
@@ -764,6 +947,7 @@ class SubscriptionService:
         for src in sub.sources:
             fetched[self._source_key(src)] = self._fetch_source(
                 src, [sub])
+        self._record_observations([sub], fetched, self.now())
         matched = self._new_showtimes(
             sub, self._match_for_sub(sub, fetched))
         if not matched:
@@ -925,10 +1109,14 @@ class SubscriptionService:
     # ---- 管理统计 ----
     @staticmethod
     def mask_email(email: str) -> str:
+        """邮箱打码：露前 3 位与末位，够区分不同用户又不露全址
+        （如 249***8@qq.com）；本地部分太短时只露首位。"""
         local, _, domain = (email or "").partition("@")
         if not domain:
             return "***"
-        return f"{local[:1]}***@{domain}"
+        if len(local) <= 4:
+            return f"{local[:1]}***@{domain}"
+        return f"{local[:3]}***{local[-1]}@{domain}"
 
     def _check_admin(self, token: str) -> None:
         """admin 鉴权；未配置 admin_token 或 token 不对一律 404，
@@ -938,10 +1126,90 @@ class SubscriptionService:
                 token, expected):
             raise WebError("not found", 404)
 
+    def _log_fallback(self, feature: str, fallback: str) -> None:
+        """记录一次备用/降级启用（admin 依赖面板展示，失败不阻断）。"""
+        try:
+            self.store.log_fallback(feature, fallback, self.now())
+        except Exception:  # noqa: BLE001
+            log.exception("降级记录写入失败 %s/%s", feature, fallback)
+
+    def _dependency_status(self) -> list[dict]:
+        """各功能主依赖实时状态（admin 面板）。
+
+        状态由数据源健康表推导：相关线连续失败 >0 即「降级中」，
+        并附最近一次备用启用记录与近 24 小时启用次数。
+        """
+        health = self.store.list_source_health()
+        search_row = next(
+            (h for h in health if h["provider"] == "maoyan"
+             and h["cinema_id"] == "search-api"), None)
+        search_failing = bool(
+            search_row and search_row["consecutive_failures"])
+        schedule_rows = [h for h in health
+                         if not (h["provider"] == "maoyan"
+                                 and h["cinema_id"] == "search-api")]
+        schedule_failing = [h for h in schedule_rows
+                            if h["consecutive_failures"]]
+        fallbacks = self.store.recent_fallbacks(200)
+        cutoff = (self.now() - timedelta(hours=24)).isoformat()
+
+        def last(feature: str) -> tuple[str, str, int]:
+            hits = [f for f in fallbacks if f["feature"] == feature]
+            recent = [f for f in hits if f["created_at"] >= cutoff]
+            if not hits:
+                return "", "", 0
+            return (hits[0]["fallback"], hits[0]["created_at"],
+                    len(recent))
+
+        def row(feature, primary, fallback_desc, degraded, detail):
+            name, at, count = last(feature)
+            return {"feature": feature, "primary": primary,
+                    "fallback": fallback_desc,
+                    "state": "降级中" if degraded else "正常",
+                    "detail": detail, "last_fallback": name,
+                    "last_fallback_at": at,
+                    "fallback_count_24h": count}
+
+        search_detail = (
+            f"猫眼搜索接口连续失败 "
+            f"{search_row['consecutive_failures']} 轮"
+            if search_failing else "猫眼搜索接口正常")
+        return [
+            row("放票监测", "官网+猫眼+淘票票三线排片",
+                "任一线先放即通知",
+                bool(schedule_failing) and len(schedule_failing)
+                >= len(schedule_rows) and schedule_rows,
+                (f"{len(schedule_failing)}/{len(schedule_rows)} "
+                 "条排片线连续失败" if schedule_failing
+                 else f"{len(schedule_rows)} 条排片线正常")),
+            row("电影搜索/定档跟踪", "猫眼搜索接口",
+                "淘票票 openDay → 豆瓣即将上映 → 按片名等待",
+                search_failing, search_detail),
+            row("影院搜索", "猫眼影院搜索",
+                "淘票票 searchCinemas",
+                search_failing, search_detail),
+            row("版本/语言选项", "猫眼排片选项接口",
+                "从官网/淘票票排片推导",
+                search_failing, search_detail),
+            row("发信", "Resend", "foxmail SMTP 自动回退",
+                False, "双路发信（回退自动进行）"),
+        ]
+
     def admin_stats(self, token: str) -> dict:
-        """管理页数据（统计 + 邀请码列表）。"""
+        """管理页数据（统计 + 邀请码列表 + 近 14 天趋势）。"""
         self._check_admin(token)
         counts = self.store.count_by_status()
+        now = self.now()
+        today = now.date()
+        daily_raw = self.store.daily_counts(
+            (today - timedelta(days=13)).isoformat())
+        daily = []
+        for offset in range(13, -1, -1):
+            day = today - timedelta(days=offset)
+            entry = daily_raw.get(day.isoformat(),
+                                  {"subs": 0, "notif_ok": 0,
+                                   "notif_err": 0})
+            daily.append({"date": day.isoformat(), **entry})
         return {
             "counts": counts,
             "total": sum(counts.values()),
@@ -950,7 +1218,12 @@ class SubscriptionService:
             "source_health": self.store.list_source_health(),
             "invite_codes": self.store.list_invites(),
             "config_invite_codes": list(self.config.invite_codes),
-            "now": self.now(),
+            "daily": daily,
+            "observations": self.store.count_observations(),
+            "dependencies": self._dependency_status(),
+            "verified_pairs": self.store.list_verified_pairs(50),
+            "observation_analysis": self._observation_analysis(),
+            "now": now,
         }
 
     # ---- 邀请码管理（admin 页与 CLI 共用）----
@@ -1015,6 +1288,150 @@ class SubscriptionService:
                                  revoked: bool) -> InviteCode:
         self._check_admin(token)
         return self.set_invite_revoked(code, revoked)
+
+    def admin_cancel_subscription(self, token: str,
+                                  sub_id: str) -> Subscription:
+        """admin 手动取消订阅（待验证/监测中均可）。"""
+        self._check_admin(token)
+        sub = self.store.get(sub_id)
+        if sub is None:
+            raise WebError("订阅不存在", 404)
+        if sub.status in ("pending", "active"):
+            self.store.update(sub.id, status="cancelled")
+            sub.status = "cancelled"
+            log.info("admin 取消订阅 id=%s %s", sub.id[:8],
+                     sub.describe())
+        return sub
+
+    def admin_resend_verify(self, token: str,
+                            sub_id: str) -> Subscription:
+        """admin 重发验证邮件（换新验证/取消链接，旧链接失效）。"""
+        self._check_admin(token)
+        sub = self.store.get(sub_id)
+        if sub is None:
+            raise WebError("订阅不存在", 404)
+        if sub.status != "pending":
+            raise WebError("只有待验证订阅可以重发验证邮件")
+        verify_token = secrets.token_urlsafe(32)
+        cancel_token = secrets.token_urlsafe(32)
+        self.store.set_tokens(sub.id, verify_token, cancel_token)
+        try:
+            self.mailer.send(
+                sub.email,
+                f"【Matinee】请确认您的订阅：《{sub.movie_title}》"
+                f"{sub.date_label} · {sub.cinema_name}",
+                self._verify_body(sub, verify_token, cancel_token))
+        except MailError as e:
+            raise WebError(f"邮件发送失败（{e}）", 502) from e
+        log.info("admin 重发验证邮件 id=%s", sub.id[:8])
+        return sub
+
+    def _observation_analysis(self) -> dict:
+        """放票观测初步统计（admin 面板）。
+
+        只统计有完整区间（开票前查过未开票、后查到可购）的
+        观测：平均提前天数、常见放票时刻、哪条源先放。
+        样本少时只给条数，不下结论。
+        """
+        rows = [r for r in self.store.list_observations(2000)
+                if r["first_on_sale_at"] and r["last_not_on_sale_at"]]
+        total = self.store.count_observations()
+        if not rows:
+            return {"total": total, "valid": 0, "cinemas": [],
+                    "first_source": []}
+        by_cinema: dict[str, dict] = {}
+        first_source: dict[str, int] = {}
+        # 同一影院/电影/日期多源时，最早 first_on_sale 的源算先放
+        groups: dict[tuple, list[dict]] = {}
+        for r in rows:
+            groups.setdefault(
+                (r["cinema_name"], r["movie_title"], r["show_date"]),
+                []).append(r)
+        for group in groups.values():
+            earliest = min(g["first_on_sale_at"] for g in group)
+            for g in group:
+                if g["first_on_sale_at"] == earliest:
+                    first_source[g["provider"]] = \
+                        first_source.get(g["provider"], 0) + 1
+                    break
+        for r in rows:
+            entry = by_cinema.setdefault(r["cinema_name"], {
+                "cinema": r["cinema_name"], "samples": 0,
+                "lead_days": [], "hours": []})
+            try:
+                on_sale = datetime.fromisoformat(r["first_on_sale_at"])
+                show_day = date.fromisoformat(r["show_date"])
+            except ValueError:
+                continue
+            entry["samples"] += 1
+            entry["lead_days"].append((show_day - on_sale.date()).days)
+            entry["hours"].append(on_sale.hour)
+        cinemas = []
+        for entry in sorted(by_cinema.values(),
+                            key=lambda e: -e["samples"]):
+            leads = entry.pop("lead_days")
+            hours = entry.pop("hours")
+            entry["avg_lead_days"] = (
+                round(sum(leads) / len(leads), 1) if leads else None)
+            entry["common_hour"] = (
+                max(set(hours), key=hours.count) if hours else None)
+            cinemas.append(entry)
+        return {"total": total, "valid": len(rows),
+                "cinemas": cinemas,
+                "first_source": sorted(
+                    first_source.items(), key=lambda kv: -kv[1])}
+
+    def _send_waiting_reminders(
+            self, subs: list[Subscription]) -> int:
+        """等待定档超时提醒：无档期且等待超过阈值，发一次邮件。
+
+        防片名填错/片子无声撤档时静默等待；已知远期档期的
+        不提醒。发送失败不标记，下一轮重试。
+        """
+        days = self.config.waiting_remind_days
+        if days <= 0:
+            return 0
+        now = self.now()
+        sent = 0
+        for sub in subs:
+            if not sub.waiting_release or sub.release_date:
+                continue
+            if sub.waiting_reminded_at:
+                continue
+            try:
+                created = datetime.fromisoformat(sub.created_at)
+            except ValueError:
+                continue
+            if (now - created).days < days:
+                continue
+            body = (
+                f"您好，您订阅的《{sub.movie_title}》上映首日提醒"
+                f"已等待 {(now - created).days} 天，仍未查到定档"
+                "信息。\n\n"
+                f"  {sub.describe()}\n\n"
+                "可能原因：影片尚未定档、档期推迟，或片名填写"
+                "有误。订阅仍在继续等待，定档后会邮件告知、"
+                "开票即通知。\n"
+                "如片名有误或不再需要，可到订阅页「查询我的"
+                f"订阅」修改或取消：{self.config.public_base_url}/"
+                "\n\nMatinee\n")
+            try:
+                self.mailer.send(
+                    sub.email,
+                    f"【Matinee】《{sub.movie_title}》仍在等待定档",
+                    body)
+            except MailError as e:
+                log.warning("等待定档提醒发送失败 id=%s: %s",
+                            sub.id[:8], e)
+                continue
+            self.store.update(
+                sub.id, waiting_reminded_at=now.isoformat())
+            self.store.log_notification(
+                subscription_id=sub.id, email=sub.email,
+                kind="release", status="ok",
+                detail=f"等待定档超时提醒（{days} 天）", now=now)
+            sent += 1
+        return sent
 
     # ---- 邮件正文 ----
     @staticmethod
@@ -1177,27 +1594,36 @@ class SubscriptionService:
                 continue
             self._release_checked[key] = now
             title = group[0].movie_title
+            matched = None
             try:
                 results = self._maoyan_search_movies(
                     title, 20, include_undated=True)
-            except Exception as e:  # noqa: BLE001 - 查不到等下一轮
-                log.warning("上映首日定档查询失败 %r: %s", title, e)
-                continue
-            matched = None
+            except Exception as e:  # noqa: BLE001 - 转兜底链
+                log.warning("上映首日定档查询失败 %r: %s，转兜底",
+                            title, e)
+                results = None
             for result in results or []:
                 if key and str(result.get("id") or "") == key:
                     matched = result
                     break
             if matched is None:
                 for result in results or []:
-                    if (result.get("name") or "").strip() == title:
+                    name = normalize(result.get("name") or "")
+                    wanted = normalize(title)
+                    if name and (name == wanted or wanted in name):
                         matched = result
                         break
-            if matched is None:
-                log.warning("上映首日定档查询未命中 %r（id=%s），保持原状态",
-                            title, key)
-                continue
-            release = self._parse_date(matched.get("release_date"))
+            if matched is not None:
+                release = self._parse_date(matched.get("release_date"))
+            else:
+                # 猫眼不可用/未命中：淘票票 openDay -> 豆瓣即将上映。
+                # 兜底查不到不等于撤档，保持原状态等下一轮。
+                release = self._fallback_release_date(group, title)
+                if release is None:
+                    log.warning("上映首日定档查询未命中 %r（id=%s）"
+                                "且兜底无数据，保持原状态", title, key)
+                    continue
+                matched = {}
             for sub in group:
                 if release is None:
                     new_from = new_to = ""
@@ -1230,6 +1656,79 @@ class SubscriptionService:
                     self._send_release_change_mail(
                         sub, old_release, new_release)
         return changed
+
+    def _fallback_release_date(
+            self, group: list[Subscription],
+            title: str) -> date | None:
+        """猫眼搜索不可用时的定档兜底链。
+
+        1) 淘票票排片 showVos.openDay：仅该影院已排片时有；
+        2) 豆瓣「即将上映」页：仅近期待上映列表内有（实测
+           2026-12-20 只有 11 条、覆盖约两周）。
+        两者都查不到返回 None（不作撤档证据）。
+        """
+        for sub in group:
+            for src in sub.sources:
+                if src.get("provider") != "taopiaopiao":
+                    continue
+                try:
+                    fetch = getattr(self._provider("taopiaopiao"),
+                                    "fetch_release_date", None)
+                    if fetch is None:
+                        continue
+                    found = self._parse_date(fetch(
+                        str(src["cinema_id"]), title))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("淘票票 openDay 兜底失败 %r: %s",
+                                title, e)
+                    continue
+                if found is not None:
+                    log.info("定档兜底命中（淘票票 openDay）%r -> %s",
+                             title, found)
+                    self._log_fallback("电影搜索/定档跟踪",
+                                       "淘票票 openDay")
+                    return found
+        try:
+            for name, release in self._douban_coming():
+                if normalize(title) in normalize(name):
+                    log.info("定档兜底命中（豆瓣即将上映）%r -> %s",
+                             title, release)
+                    self._log_fallback("电影搜索/定档跟踪",
+                                       "豆瓣即将上映页")
+                    return release
+        except Exception as e:  # noqa: BLE001
+            log.warning("豆瓣即将上映兜底失败 %r: %s", title, e)
+        return None
+
+    def _douban_coming(self) -> list[tuple[str, date]]:
+        """豆瓣即将上映页 [(片名, 上映日)]，缓存 6 小时。
+
+        页面只给「M月D日」，年份按与今天的距离推断（列表均为
+        未来日期，跨年时月份小于当前月即下一年）。
+        """
+        now = self.now()
+        cache = self._douban_coming_cache
+        if cache and (now - cache[0]).total_seconds() < 6 * 3600:
+            return cache[1]
+        _, text, _ = self._http.request(
+            "GET", "https://movie.douban.com/coming",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; "
+                     "Win64; x64) AppleWebKit/537.36 Chrome/131.0 "
+                     "Safari/537.36"})
+        today = now.date()
+        rows: list[tuple[str, date]] = []
+        for month, day, name in re.findall(
+                r"<td>\s*(\d+)月(\d+)日\s*</td>\s*<td>\s*"
+                r"<a[^>]*>([^<]+)</a>", text):
+            try:
+                release = date(today.year, int(month), int(day))
+            except ValueError:
+                continue
+            if (today - release).days > 180:
+                release = date(today.year + 1, int(month), int(day))
+            rows.append((name.strip(), release))
+        self._douban_coming_cache = (now, rows)
+        return rows
 
     def _send_release_change_mail(self, sub: Subscription,
                                   old_release: str,
@@ -1282,7 +1781,8 @@ class SubscriptionService:
         now = self.now()
         cleaned = self.store.cleanup(
             now, self.config.verify_ttl_hours,
-            self.config.verified_pair_ttl_days)
+            self.config.verified_pair_ttl_days,
+            self.config.retention_days)
         subs = self.store.active()
         stats = {"active": len(subs), "sources_fetched": 0,
                  "notified": 0, "mail_errors": 0, "source_errors": 0,
@@ -1291,6 +1791,7 @@ class SubscriptionService:
         if not subs:
             return stats
         stats["release_updated"] = self._refresh_release_dates(subs)
+        stats["waiting_reminded"] = self._send_waiting_reminders(subs)
         subs = [s for s in subs if not s.waiting_release]
         stats["release_waiting"] = stats["active"] - len(subs)
         if not subs:
@@ -1319,6 +1820,7 @@ class SubscriptionService:
                 if hk not in self._horizons or d > self._horizons[hk]:
                     self._horizons[hk] = d
 
+        self._record_observations(subs, fetched, now)
         for sub in subs:
             matched = self._new_showtimes(
                 sub, self._match_for_sub(sub, fetched))
@@ -1333,6 +1835,61 @@ class SubscriptionService:
                 stats["mail_errors"] += 1
         log.info("web 盯盘一轮: %s", stats)
         return stats
+
+    def _record_observations(
+            self, subs: list[Subscription],
+            fetched: dict[str, list[Showtime] | None],
+            now: datetime) -> None:
+        """把本轮查询结果记为放票观测（只记有订阅盯的组合）。
+
+        每条订阅的每个数据源、目标范围内每一天记一个状态：
+        absent/present/on_sale。多个订阅盯同一组合时合并取最强
+        状态。数据源查询失败（None）不记，避免把故障记成未放票。
+        记录失败只记日志，不影响通知主流程。
+        """
+        rank = {"absent": 0, "present": 1, "on_sale": 2}
+        best: dict[tuple, tuple[str, dict, str]] = {}
+        for sub in subs:
+            start = self._parse_date(sub.date_from)
+            end = self._parse_date(sub.date_to)
+            if start is None or end is None:
+                continue
+            wanted = normalize(sub.movie_title)
+            for src in sub.sources:
+                shows = fetched.get(self._source_key(src))
+                if shows is None:
+                    continue
+                day = start
+                while day <= end:
+                    state = "absent"
+                    for show in shows:
+                        if show.start_time.date() != day:
+                            continue
+                        title = normalize(show.movie_title)
+                        if wanted not in title and title not in wanted:
+                            continue
+                        state = ("on_sale" if show.status
+                                 == ShowtimeStatus.ON_SALE
+                                 else "present")
+                        if state == "on_sale":
+                            break
+                    key = (src["provider"], str(src["cinema_id"]),
+                           sub.movie_title, day.isoformat())
+                    if key not in best or \
+                            rank[state] > rank[best[key][0]]:
+                        best[key] = (state, src, sub.cinema_name)
+                    day += timedelta(days=1)
+        for (provider, cinema_id, title, show_date), \
+                (state, src, cinema_name) in best.items():
+            try:
+                self.store.record_observation(
+                    provider=provider, cinema_id=cinema_id,
+                    cinema_name=src.get("cinema_name") or cinema_name,
+                    movie_title=title, show_date=show_date,
+                    state=state, now=now)
+            except Exception:  # noqa: BLE001 - 观测不拖垮通知
+                log.exception("放票观测记录失败 %s:%s %s %s",
+                              provider, cinema_id, title, show_date)
 
     @staticmethod
     def _showtime_key(sub: Subscription, s: Showtime) -> str:

@@ -129,6 +129,12 @@ class WebConfig:
     # 已验证配对免验证（v0.14.0）：同一邀请码+邮箱验证过一次后，
     # 有效期内再订免邮箱验证直接生效（每次使用刷新有效期）；0=关闭
     verified_pair_ttl_days: int = 180
+    # 数据保留：已结束订阅/通知记录保留天数（0=永久保留）；
+    # 放票观测不清理。用户量小默认留一年。
+    retention_days: int = 365
+    # 上映首日等待定档超过此天数仍无档期，发一次提醒邮件
+    # （防片名填错静默等待）；0=关闭。
+    waiting_remind_days: int = 30
 
     @property
     def mail_sender(self) -> str:
@@ -245,6 +251,8 @@ def load_web_config(path: str | Path) -> WebConfig:
             raw.get("immediate_check_on_verify", True)),
         verified_pair_ttl_days=int(
             raw.get("verified_pair_ttl_days", 180)),
+        retention_days=int(raw.get("retention_days", 365)),
+        waiting_remind_days=int(raw.get("waiting_remind_days", 30)),
     )
     if raw.get("user_agent"):
         cfg.user_agent = str(raw["user_agent"])
@@ -266,6 +274,9 @@ def load_web_config(path: str | Path) -> WebConfig:
             raise WebConfigError(f"{name} 必须 >= 1")
     if cfg.verified_pair_ttl_days < 0:
         raise WebConfigError("verified_pair_ttl_days 不能为负数（0=关闭）")
+    if cfg.retention_days < 0 or cfg.waiting_remind_days < 0:
+        raise WebConfigError(
+            "retention_days/waiting_remind_days 不能为负数（0=关闭）")
     if cfg.admin_email and "@" not in cfg.admin_email:
         raise WebConfigError("admin_email 格式不正确")
     if cfg.mail_provider not in ("smtp", "resend"):

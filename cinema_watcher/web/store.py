@@ -81,6 +81,7 @@ class Subscription:
     verified_at: str = ""
     notified_at: str = ""
     notified_summary: str = ""
+    waiting_reminded_at: str = ""  # 等待定档超时提醒已发时刻（只发一次）
 
     def __post_init__(self):
         if not self.date_from:
@@ -263,6 +264,25 @@ CREATE TABLE IF NOT EXISTS verified_pairs (
     last_used_at TEXT NOT NULL,
     PRIMARY KEY (invite_hash, email)
 );
+CREATE TABLE IF NOT EXISTS release_observations (
+    provider TEXT NOT NULL,
+    cinema_id TEXT NOT NULL,
+    cinema_name TEXT NOT NULL DEFAULT '',
+    movie_title TEXT NOT NULL,
+    show_date TEXT NOT NULL,
+    first_checked_at TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT NOT NULL DEFAULT '',
+    first_present_at TEXT NOT NULL DEFAULT '',
+    first_on_sale_at TEXT NOT NULL DEFAULT '',
+    last_not_on_sale_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (provider, cinema_id, movie_title, show_date)
+);
+CREATE TABLE IF NOT EXISTS fallback_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    feature TEXT NOT NULL,
+    fallback TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS source_health (
     source_key TEXT PRIMARY KEY,
     provider TEXT NOT NULL DEFAULT '',
@@ -295,7 +315,7 @@ class SubscriptionStore:
         cols = {row[1] for row in self._conn.execute(
             "PRAGMA table_info(subscriptions)")}
         for col in ("date_from", "date_to", "movie_id", "release_date",
-                    "invite_hash"):
+                    "invite_hash", "waiting_reminded_at"):
             if col not in cols:
                 self._conn.execute(
                     f"ALTER TABLE subscriptions ADD COLUMN {col} "
@@ -377,7 +397,10 @@ class SubscriptionStore:
             seat_zone=row["seat_zone"], ip=row["ip"],
             created_at=row["created_at"], verified_at=row["verified_at"],
             notified_at=row["notified_at"],
-            notified_summary=row["notified_summary"])
+            notified_summary=row["notified_summary"],
+            waiting_reminded_at=(row["waiting_reminded_at"]
+                                 if "waiting_reminded_at" in row.keys()
+                                 else ""))
 
     def get(self, sub_id: str) -> Subscription | None:
         with self._lock:
@@ -402,7 +425,7 @@ class SubscriptionStore:
                    "notified_summary", "date", "date_from", "date_to",
                    "mode", "movie_id", "release_date",
                    "include_preview", "notify_mode",
-                   "notified_keys_json"}
+                   "notified_keys_json", "waiting_reminded_at"}
         items = [(k, v) for k, v in fields.items() if k in allowed]
         if not items:
             return
@@ -567,6 +590,99 @@ class SubscriptionStore:
                 (limit,)).fetchall()
         return [dict(r) for r in rows]
 
+    def daily_counts(self, since_date: str) -> dict[str, dict]:
+        """since_date（YYYY-MM-DD）起每日新订阅数与通知成败数。
+
+        created_at 是带时区偏移的 ISO 串，取前 10 位即本地日期，
+        不能用 sqlite date()（会按 UTC 换算错位一天）。
+        返回 {日期: {"subs": n, "notif_ok": n, "notif_err": n}}，
+        无数据的日期不在结果里，由调用方补零。
+        """
+        out: dict[str, dict] = {}
+        with self._lock:
+            for row in self._conn.execute(
+                    "SELECT substr(created_at,1,10) AS d, COUNT(*) AS n "
+                    "FROM subscriptions WHERE substr(created_at,1,10)>=? "
+                    "GROUP BY d", (since_date,)):
+                out.setdefault(row["d"], {"subs": 0, "notif_ok": 0,
+                                          "notif_err": 0})
+                out[row["d"]]["subs"] = int(row["n"])
+            for row in self._conn.execute(
+                    "SELECT substr(created_at,1,10) AS d, status, "
+                    "COUNT(*) AS n FROM notifications "
+                    "WHERE substr(created_at,1,10)>=? "
+                    "GROUP BY d, status", (since_date,)):
+                out.setdefault(row["d"], {"subs": 0, "notif_ok": 0,
+                                          "notif_err": 0})
+                key = "notif_ok" if row["status"] == "ok" else "notif_err"
+                out[row["d"]][key] += int(row["n"])
+        return out
+
+    # ---- 放票观测（有订阅才记录，供日后探索影院放票规律）----
+    def record_observation(self, *, provider: str, cinema_id: str,
+                           cinema_name: str, movie_title: str,
+                           show_date: str, state: str,
+                           now: datetime) -> None:
+        """记录一次「某源某影院某片某日」的观测状态。
+
+        state: absent（查了、该日无此片场次）/ present（有场次
+        但不可购）/ on_sale（可购）。first_on_sale_at 只记首次，
+        last_not_on_sale_at 记开票前最后一次未开票观测，两者
+        夹出实际放票时刻的区间（精度取决于轮询间隔）。
+        只存影院/电影/日期/时刻，不含任何用户信息。
+        """
+        now_iso = now.isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM release_observations WHERE provider=? "
+                "AND cinema_id=? AND movie_title=? AND show_date=?",
+                (provider, cinema_id, movie_title, show_date)).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO release_observations (provider,"
+                    "cinema_id,cinema_name,movie_title,show_date,"
+                    "first_checked_at,last_checked_at,first_present_at,"
+                    "first_on_sale_at,last_not_on_sale_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (provider, cinema_id, cinema_name, movie_title,
+                     show_date, now_iso, now_iso,
+                     now_iso if state != "absent" else "",
+                     now_iso if state == "on_sale" else "",
+                     now_iso if state != "on_sale" else ""))
+            else:
+                first_present = row["first_present_at"] or (
+                    now_iso if state != "absent" else "")
+                first_on_sale = row["first_on_sale_at"] or (
+                    now_iso if state == "on_sale" else "")
+                last_not = row["last_not_on_sale_at"]
+                if state != "on_sale" and not row["first_on_sale_at"]:
+                    last_not = now_iso
+                self._conn.execute(
+                    "UPDATE release_observations SET cinema_name=?,"
+                    "last_checked_at=?,first_present_at=?,"
+                    "first_on_sale_at=?,last_not_on_sale_at=? "
+                    "WHERE provider=? AND cinema_id=? "
+                    "AND movie_title=? AND show_date=?",
+                    (cinema_name or row["cinema_name"], now_iso,
+                     first_present, first_on_sale, last_not,
+                     provider, cinema_id, movie_title, show_date))
+            self._conn.commit()
+
+    def count_observations(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM release_observations"
+            ).fetchone()
+        return int(row["n"])
+
+    def list_observations(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM release_observations "
+                "ORDER BY show_date DESC, movie_title LIMIT ?",
+                (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
     # ---- 算术验证码（答案只存哈希，一次性）----
     def create_captcha(self, captcha_id: str, answer_hash: str, ip: str,
                        now: datetime, expires_at: datetime) -> None:
@@ -636,6 +752,28 @@ class SubscriptionStore:
             rows = self._conn.execute(
                 "SELECT * FROM source_health "
                 "ORDER BY provider, cinema_id").fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- 降级/备用启用记录（admin 依赖状态面板）----
+    def log_fallback(self, feature: str, fallback: str,
+                     now: datetime) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO fallback_log (feature, fallback,"
+                "created_at) VALUES (?,?,?)",
+                (feature, fallback, now.isoformat()))
+            # 只保留最近 200 条，避免无限增长
+            self._conn.execute(
+                "DELETE FROM fallback_log WHERE id NOT IN "
+                "(SELECT id FROM fallback_log ORDER BY id DESC "
+                "LIMIT 200)")
+            self._conn.commit()
+
+    def recent_fallbacks(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM fallback_log ORDER BY id DESC "
+                "LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     # ---- 邀请码管理（一人一码/限次/过期/吊销）----
@@ -746,8 +884,34 @@ class SubscriptionStore:
         return now - last <= timedelta(days=ttl_days)
 
     # ---- 过期清理 ----
+    def list_verified_pairs(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT invite_hash, email, verified_at, last_used_at "
+                "FROM verified_pairs ORDER BY last_used_at DESC "
+                "LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_verify_token(self, sub_id: str, token: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE subscriptions SET verify_token_hash=? "
+                "WHERE id=?", (hash_token(token), sub_id))
+            self._conn.commit()
+
+    def set_tokens(self, sub_id: str, verify_token: str,
+                   cancel_token: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE subscriptions SET verify_token_hash=?,"
+                "cancel_token_hash=? WHERE id=?",
+                (hash_token(verify_token), hash_token(cancel_token),
+                 sub_id))
+            self._conn.commit()
+
     def cleanup(self, now: datetime, verify_ttl_hours: int,
-                verified_pair_ttl_days: int = 180) -> dict:
+                verified_pair_ttl_days: int = 180,
+                retention_days: int = 365) -> dict:
         """删除超时未验证订阅；活跃订阅过了目标日期标 expired；
         过期的已验证配对一并清掉。"""
         from datetime import timedelta
@@ -777,6 +941,22 @@ class SubscriptionStore:
                     "DELETE FROM verified_pairs WHERE last_used_at<?",
                     ((now - timedelta(
                         days=verified_pair_ttl_days)).isoformat(),))
+            # 数据保留：已结束订阅与通知记录保留 retention_days
+            # （默认一年，用户量小宁可留长）；放票观测长期保留
+            # 供规律分析，不在此清理。
+            purged = 0
+            if retention_days > 0:
+                cutoff = (now - timedelta(
+                    days=retention_days)).isoformat()
+                cur = self._conn.execute(
+                    "DELETE FROM subscriptions WHERE status IN "
+                    "('done','cancelled','expired') AND created_at<?",
+                    (cutoff,))
+                purged += cur.rowcount
+                cur = self._conn.execute(
+                    "DELETE FROM notifications WHERE created_at<?",
+                    (cutoff,))
+                purged += cur.rowcount
             self._conn.commit()
         return {"deleted_pending": deleted_pending,
-                "expired_active": expired_active}
+                "expired_active": expired_active, "purged_old": purged}
