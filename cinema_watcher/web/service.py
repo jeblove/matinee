@@ -5,8 +5,11 @@ fetch_showtimes 查询；各订阅再按自己的电影/日期/开场时间范�
 版本/语言过滤（复用个人版 matching），双线订阅跨源合并去重
 （复用 merging）。座位区域只对将要通知的订阅做 enrichment，
 语义与个人版一致：只携带信息，绝不作过滤/触发条件。
-一次性：首次匹配到可购场次 -> 发通知邮件 -> 订阅 done 自动结束；
-邮件发送失败则保持 active，下一轮重试。
+通知方式：once 一次性（首次匹配到可购场次 -> 发通知邮件 ->
+订阅 done 自动结束）；incremental 增量（只通知未通知过的新增
+匹配场次，订阅保持 active 直到目标日期过完或用户取消，适合
+影院分批放票）。邮件发送失败则保持 active，下一轮重试。
+上映首日订阅定档/改档/撤档时另发一封告知邮件，不等开票。
 """
 from __future__ import annotations
 
@@ -26,7 +29,7 @@ from typing import Any, Callable
 from ..config import MovieFilter, Source, Watch
 from ..http_client import HttpClient
 from ..matching import showtime_matches
-from ..merging import merge_showtimes
+from ..merging import canonical_key, merge_showtimes
 from ..models import Showtime, ShowtimeStatus
 from ..providers import get_provider
 from ..seat_zone import parse_seat_zone, summarize_zone
@@ -92,6 +95,20 @@ class SubscriptionService:
                     name, self._http, self.tz, self.config.plugin_dirs)
         return self._providers[name]
 
+    # 猫眼搜索类接口（影院/电影搜索、排片选项、定档跟踪）的健康
+    # 记录与场次数据源共用 source_health 与告警阈值：这类接口
+    # 失效不会让已有订阅立刻报错（片名校验 fail-open、定档保持
+    # 原状态重试），不记录就没人知道。注意只在有人搜索/有上映
+    # 首日订阅跟踪时才有调用，无调用时不会主动探活。
+    _MAOYAN_API_SOURCE = {"provider": "maoyan",
+                          "cinema_id": "search-api",
+                          "label": "猫眼搜索/排片接口",
+                          "cinema_name": "", "provider_options": {}}
+
+    def _record_maoyan_api(self, *, ok: bool, error: str = "") -> None:
+        self._record_source_result(
+            self._MAOYAN_API_SOURCE, ok=ok, error=error)
+
     # ---- 影院搜索（猫眼）----
     def search_cinemas(self, invite_code: str, city_id: Any,
                        keyword: str) -> list[dict]:
@@ -110,7 +127,9 @@ class SubscriptionService:
         try:
             results = search(keyword, city_id)
         except Exception as e:  # noqa: BLE001
+            self._record_maoyan_api(ok=False, error=str(e))
             raise WebError(f"影院搜索失败: {e}", 502) from e
+        self._record_maoyan_api(ok=True)
         return [{"id": str(r.get("id")), "name": r.get("nm") or "",
                  "addr": r.get("addr") or ""}
                 for r in results[:20] if r.get("id")]
@@ -123,11 +142,17 @@ class SubscriptionService:
         if search is None:
             raise WebError("猫眼 provider 不支持电影搜索", 500)
         try:
-            return search(keyword, city_id,
-                          include_undated=include_undated)
-        except TypeError:
-            # 旧 provider 实现不认 include_undated，退回两参调用
-            return search(keyword, city_id)
+            try:
+                results = search(keyword, city_id,
+                                 include_undated=include_undated)
+            except TypeError:
+                # 旧 provider 实现不认 include_undated，退回两参调用
+                results = search(keyword, city_id)
+        except Exception as e:  # noqa: BLE001 - 记录后原样抛出
+            self._record_maoyan_api(ok=False, error=str(e))
+            raise
+        self._record_maoyan_api(ok=True)
+        return results
 
     def search_movies(self, invite_code: str, keyword: str,
                       city_id: Any,
@@ -188,7 +213,9 @@ class SubscriptionService:
         try:
             options = fetch(maoyan_id, movie_title, date_str) or {}
         except Exception as e:  # noqa: BLE001
+            self._record_maoyan_api(ok=False, error=str(e))
             raise WebError(f"排片查询失败: {e}", 502) from e
+        self._record_maoyan_api(ok=True)
         versions = [str(v) for v in options.get("versions") or [] if v]
         languages = [str(v) for v in options.get("languages") or [] if v]
         halls = [str(v) for v in options.get("halls") or [] if v]
@@ -295,9 +322,14 @@ class SubscriptionService:
                     log.warning("maoyan provider 无 fetch_movie_options，"
                                 "跳过点映日期校验: %s", movie_title)
                     return
-                options = fetch(
-                    maoyan_id, movie_title,
-                    target_date.isoformat()) or {}
+                try:
+                    options = fetch(
+                        maoyan_id, movie_title,
+                        target_date.isoformat()) or {}
+                except Exception as e:  # noqa: BLE001
+                    self._record_maoyan_api(ok=False, error=str(e))
+                    raise
+                self._record_maoyan_api(ok=True)
                 earliest = self._parse_date(
                     options.get("earliest_date"))
         except WebError:
@@ -433,6 +465,10 @@ class SubscriptionService:
         include_preview = mode == "release_day" and str(
             form.get("include_preview") or "").strip().lower() \
             in ("1", "true", "on", "yes")
+        notify_mode = str(form.get("notify_mode") or "").strip() \
+            or (keep.notify_mode if keep is not None else "once")
+        if notify_mode not in ("once", "incremental"):
+            raise WebError("通知方式不正确")
 
         movie_title = str(form.get("movie_title", "")).strip()
         if not movie_title or len(movie_title) > 100:
@@ -515,6 +551,7 @@ class SubscriptionService:
             "mode": mode, "movie_id": movie_id,
             "release_date": release.isoformat() if release else "",
             "include_preview": include_preview,
+            "notify_mode": notify_mode,
             "time_from": time_from, "time_to": time_to,
             "version_keywords": _split_keywords(
                 form.get("version_keywords")),
@@ -727,7 +764,8 @@ class SubscriptionService:
         for src in sub.sources:
             fetched[self._source_key(src)] = self._fetch_source(
                 src, [sub])
-        matched = self._match_for_sub(sub, fetched)
+        matched = self._new_showtimes(
+            sub, self._match_for_sub(sub, fetched))
         if not matched:
             return False
         if sub.seat_zone:
@@ -877,7 +915,9 @@ class SubscriptionService:
         try:
             results = search(keyword, city_id)
         except Exception as e:  # noqa: BLE001
+            self._record_maoyan_api(ok=False, error=str(e))
             raise WebError(f"影院搜索失败: {e}", 502) from e
+        self._record_maoyan_api(ok=True)
         return [{"id": str(r.get("id")), "name": r.get("nm") or "",
                  "addr": r.get("addr") or ""}
                 for r in results[:20] if r.get("id")]
@@ -977,6 +1017,15 @@ class SubscriptionService:
         return self.set_invite_revoked(code, revoked)
 
     # ---- 邮件正文 ----
+    @staticmethod
+    def _notify_mode_sentence(sub: Subscription) -> str:
+        if sub.notify_mode == "incremental":
+            return ("场次开放购票后，我们会发送通知邮件至此邮箱；"
+                    "此为增量通知订阅，之后新增的匹配场次也会继续"
+                    "通知，直到目标日期过完或您取消订阅。")
+        return ("场次开放购票后，我们会发送通知邮件至此邮箱，"
+                "订阅随即自动结束（一次性订阅）。")
+
     def _verify_body(self, sub: Subscription, verify_token: str,
                      cancel_token: str) -> str:
         base = self.config.public_base_url
@@ -984,8 +1033,7 @@ class SubscriptionService:
             f"您好，感谢您订阅 Matinee 场次提醒：\n\n  {sub.describe()}\n\n"
             f"请点击下方链接确认订阅，确认后我们将开始为您监测场次（链接 {self.config.verify_ttl_hours} "
             f"小时内有效）：\n{base}/verify?token={verify_token}\n\n"
-            "场次开放购票后，我们会发送通知邮件至此邮箱，订阅随即自动结束"
-            "（一次性订阅）。\n"
+            f"{self._notify_mode_sentence(sub)}\n"
             f"如需取消订阅，可随时点击：{base}/cancel?token={cancel_token}\n\n"
             "如非您本人订阅，忽略本邮件即可，订阅不会生效。\n\n"
             "Matinee\n")
@@ -996,15 +1044,17 @@ class SubscriptionService:
         return (
             f"您好，您的 Matinee 订阅已生效：\n\n  {sub.describe()}\n\n"
             "该邀请码与邮箱此前已完成验证，本次订阅无需再次验证，"
-            "我们已开始为您监测场次。场次开放购票后，我们会发送"
-            "通知邮件至此邮箱，订阅随即自动结束（一次性订阅）。\n"
+            f"我们已开始为您监测场次。{self._notify_mode_sentence(sub)}\n"
             f"如需取消订阅，可随时点击：{base}/cancel?token={cancel_token}\n\n"
             "如非您本人订阅，请点击上方取消链接取消本次订阅。\n\n"
             "Matinee\n")
 
     def _notify_body(self, sub: Subscription,
                      showtimes: list[Showtime]) -> str:
-        lines = [f"您订阅的场次已开放购票：{sub.cinema_name}《{sub.movie_title}》"
+        incremental = sub.notify_mode == "incremental"
+        head = ("您订阅的场次有新增开放购票" if incremental
+                else "您订阅的场次已开放购票")
+        lines = [f"{head}：{sub.cinema_name}《{sub.movie_title}》"
                  f"{sub.date_label} 以下场次可购：", ""]
         ordered = sorted(showtimes, key=lambda x: x.start_time)
         multi_day = len({s.start_time.date() for s in ordered}) > 1
@@ -1025,11 +1075,19 @@ class SubscriptionService:
                 lines.append(f"  购票：{s.booking_url}")
         reorder = (f"{self.config.public_base_url}/?"
                    + urlencode(sub.reorder_params()))
+        if incremental:
+            tail = ("此为增量通知订阅：订阅继续监测中，之后新增的"
+                    "匹配场次会再发邮件通知（已通知过的场次不会"
+                    "重复通知），直到目标日期过完或您取消订阅。"
+                    "如需取消，可到订阅页「查询我的订阅」操作："
+                    f"{self.config.public_base_url}/")
+        else:
+            tail = ("本次为一次性订阅，通知后已自动结束；"
+                    "如需监测其他场次，可一键再订（已预填影院/电影/"
+                    f"版本等条件）：{reorder}")
         lines += ["",
                   "热门场次座位售出较快，建议尽快前往购票页选座。",
-                  "本次为一次性订阅，通知后已自动结束；"
-                  "如需监测其他场次，可一键再订（已预填影院/电影/"
-                  f"版本等条件）：{reorder}", "", "Matinee"]
+                  tail, "", "Matinee"]
         return "\n".join(lines) + "\n"
 
     def next_poll_interval_seconds(self) -> int:
@@ -1153,19 +1211,71 @@ class SubscriptionService:
                 if (sub.release_date, sub.date_from, sub.date_to) == \
                         (new_release, new_from, new_to):
                     continue
+                old_release = sub.release_date
                 self.store.update(
                     sub.id, release_date=new_release, date=new_from,
                     date_from=new_from, date_to=new_to,
                     movie_id=str(matched.get("id") or sub.movie_id))
                 log.info("上映首日定档更新 id=%s 《%s》上映日 %s -> %s，"
                          "目标日期 %s", sub.id[:8], title,
-                         sub.release_date or "待定档",
+                         old_release or "待定档",
                          new_release or "待定档", new_from or "等待中")
                 sub.release_date = new_release
                 sub.date = sub.date_from = new_from
                 sub.date_to = new_to
                 changed += 1
+                # 定档/改档/撤档发告知邮件（只在上映日本身变化时；
+                # 仅进入可订窗口落日期不发，避免与开票通知重复打扰）
+                if old_release != new_release:
+                    self._send_release_change_mail(
+                        sub, old_release, new_release)
         return changed
+
+    def _send_release_change_mail(self, sub: Subscription,
+                                  old_release: str,
+                                  new_release: str) -> None:
+        """上映首日订阅定档/改档/撤档告知；发送失败只记日志，
+        不阻塞监测（状态已落库，不重试以免重复告知）。"""
+        if not old_release and new_release:
+            subject = (f"【Matinee】《{sub.movie_title}》已定档"
+                       f" {new_release}，将监测上映首日场次")
+            what = f"已定档，上映日为 {new_release}"
+        elif old_release and not new_release:
+            subject = (f"【Matinee】《{sub.movie_title}》档期变更："
+                       "上映日待定，订阅继续等待")
+            what = f"原上映日 {old_release} 已撤档，现为待定档"
+        else:
+            subject = (f"【Matinee】《{sub.movie_title}》档期变更："
+                       f"上映日改为 {new_release}")
+            what = f"上映日由 {old_release} 改为 {new_release}"
+        if sub.waiting_release:
+            follow = ("进入可订窗口后将自动监测"
+                      f"{'含提前点映的' if sub.include_preview else ''}"
+                      "上映首日场次，开票即邮件通知您。")
+        else:
+            follow = (f"已开始监测{sub.date_label}的场次，"
+                      "开票即邮件通知您。")
+        body = (
+            f"您好，您订阅的《{sub.movie_title}》{what}。\n\n"
+            f"  {sub.describe()}\n\n{follow}\n"
+            "如需修改或取消订阅，可到订阅页「查询我的订阅」操作："
+            f"{self.config.public_base_url}/\n\nMatinee\n")
+        try:
+            self.mailer.send(sub.email, subject, body)
+        except MailError as e:
+            self.store.log_notification(
+                subscription_id=sub.id, email=sub.email,
+                kind="release", status="error", detail=str(e),
+                now=self.now())
+            log.error("定档告知邮件失败 id=%s email=%s: %s",
+                      sub.id[:8], sub.email, e)
+            return
+        self.store.log_notification(
+            subscription_id=sub.id, email=sub.email, kind="release",
+            status="ok", detail=subject, now=self.now())
+        log.info("定档告知已发送 id=%s %s -> %s",
+                 sub.id[:8], old_release or "待定档",
+                 new_release or "待定档")
 
     # ---- 合并监测一轮 ----
     def check_once(self) -> dict:
@@ -1210,7 +1320,8 @@ class SubscriptionService:
                     self._horizons[hk] = d
 
         for sub in subs:
-            matched = self._match_for_sub(sub, fetched)
+            matched = self._new_showtimes(
+                sub, self._match_for_sub(sub, fetched))
             if not matched:
                 continue
             if sub.seat_zone:
@@ -1223,24 +1334,50 @@ class SubscriptionService:
         log.info("web 盯盘一轮: %s", stats)
         return stats
 
+    @staticmethod
+    def _showtime_key(sub: Subscription, s: Showtime) -> str:
+        """增量通知去重标识：影院 + 片名/开场时间/影厅（canonical
+        key 去掉版本大类——同一影厅同一时间只有一场，版本标注
+        差异不应让同一场被当成新增重复通知）。"""
+        return sub.cinema_name + "|" + canonical_key(s).rsplit("|", 1)[0]
+
+    def _new_showtimes(self, sub: Subscription,
+                       matched: list[Showtime]) -> list[Showtime]:
+        """增量模式只留未通知过的场次；一次性模式原样返回。"""
+        if sub.notify_mode != "incremental" or not sub.notified_keys:
+            return matched
+        seen = set(sub.notified_keys)
+        return [s for s in matched
+                if self._showtime_key(sub, s) not in seen]
+
     def _try_notify(self, sub: Subscription,
                     matched: list[Showtime], now: datetime) -> str:
-        """发通知邮件并结束订阅（一次性）。
+        """发通知邮件；一次性模式通知后结束，增量模式记录已通知
+        场次后继续监测。
 
         返回 "notified" / "mail_error"（保持 active 下轮重试）/
-        "skipped"（已被即时检查/轮询另一方处理或已取消）。
-        锁内复查状态，防即时检查与轮询重复发信。
+        "skipped"（已被即时检查/轮询另一方处理或已取消）/
+        "no_new"（增量模式无新增场次）。
+        锁内复查状态与已通知集合，防即时检查与轮询重复发信。
         """
         with self._notify_lock:
             current = self.store.get(sub.id)
             if current is None or current.status != "active":
                 return "skipped"
+            incremental = current.notify_mode == "incremental"
+            if incremental:
+                matched = self._new_showtimes(current, matched)
+                if not matched:
+                    return "no_new"
+            subject = (
+                f"【Matinee】《{sub.movie_title}》新增场次开放购票："
+                f"{sub.date_label} · {sub.cinema_name}"
+                if incremental else
+                f"【Matinee】《{sub.movie_title}》已开放购票："
+                f"{sub.date_label} · {sub.cinema_name}")
             try:
                 self.mailer.send(
-                    sub.email,
-                    f"【Matinee】《{sub.movie_title}》已开放购票："
-                    f"{sub.date_label} · {sub.cinema_name}",
-                    self._notify_body(sub, matched))
+                    sub.email, subject, self._notify_body(sub, matched))
             except MailError as e:
                 self.store.log_notification(
                     subscription_id=sub.id, email=sub.email,
@@ -1250,13 +1387,27 @@ class SubscriptionService:
                           "id=%s email=%s: %s", sub.id[:8], sub.email, e)
                 return "mail_error"
             summary = "；".join(s.describe() for s in matched[:5])
-            self.store.update(sub.id, status="done",
-                              notified_at=now.isoformat(),
-                              notified_summary=summary)
+            if incremental:
+                keys = list(current.notified_keys)
+                for s in matched:
+                    key = self._showtime_key(current, s)
+                    if key not in keys:
+                        keys.append(key)
+                self.store.update(
+                    sub.id, notified_at=now.isoformat(),
+                    notified_summary=summary,
+                    notified_keys_json=json.dumps(
+                        keys, ensure_ascii=False))
+                sub.notified_keys = keys
+            else:
+                self.store.update(sub.id, status="done",
+                                  notified_at=now.isoformat(),
+                                  notified_summary=summary)
             self.store.log_notification(
                 subscription_id=sub.id, email=sub.email, kind="notify",
                 status="ok", detail=summary, now=now)
-            log.info("订阅已通知并完成 id=%s email=%s 场次=%d",
+            log.info("订阅已通知%s id=%s email=%s 场次=%d",
+                     "（增量，继续监测）" if incremental else "并完成",
                      sub.id[:8], sub.email, len(matched))
             return "notified"
 

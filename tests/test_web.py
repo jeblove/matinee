@@ -1819,3 +1819,180 @@ class IncludePreviewTest(unittest.TestCase):
         self.service.check_once()
         self.assertEqual(self.service.store.get(sub.id).status,
                          "active")
+
+
+class IncrementalNotifyTest(unittest.TestCase):
+    """增量通知：分批放票只通知新增场次，订阅保持 active。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+        self.provider = FakeProvider("maoyan", [show()])
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _create_and_verify(self, **kw):
+        sub = self.service.create_subscription(form(**kw))
+        self.service.verify(token_from(self.mailer.sent[-1], "verify"))
+        return self.service.store.get(sub.id)
+
+    def _notify_mails(self):
+        return [m for m in self.mailer.sent
+                if "开放购票" in m["subject"]]
+
+    def test_incremental_notifies_only_new_showtimes(self):
+        sub = self._create_and_verify(notify_mode="incremental")
+        self.assertEqual(sub.notify_mode, "incremental")
+        self.assertIn("增量通知", sub.describe())
+        # 首批上午场开票：通知，订阅不结束
+        self.service.check_once()
+        after = self.service.store.get(sub.id)
+        self.assertEqual(after.status, "active")
+        self.assertEqual(len(after.notified_keys), 1)
+        self.assertEqual(len(self._notify_mails()), 1)
+        self.assertIn("新增场次", self._notify_mails()[0]["subject"])
+        # 同一批场次再查：不重复通知
+        self.service.check_once()
+        self.assertEqual(len(self._notify_mails()), 1)
+        # 分批放出晚场：只通知新增晚场
+        self.provider.showtimes = [
+            show(),
+            show(showtime_id="s2",
+                 start_time=datetime(2026, 12, 21, 19, 30, tzinfo=TZ))]
+        self.service.check_once()
+        self.assertEqual(len(self._notify_mails()), 2)
+        body = self._notify_mails()[1]["body"]
+        self.assertIn("19:30", body)
+        self.assertNotIn("14:40", body)
+        self.assertEqual(
+            len(self.service.store.get(sub.id).notified_keys), 2)
+        # 目标日期过完后由 cleanup 标 expired 结束
+        self.service.store.cleanup(
+            datetime(2026, 12, 22, 12, 0, tzinfo=TZ), 48)
+        self.assertEqual(self.service.store.get(sub.id).status,
+                         "expired")
+
+    def test_once_is_default_and_ends(self):
+        sub = self._create_and_verify()
+        self.assertEqual(sub.notify_mode, "once")
+        self.service.check_once()
+        self.assertEqual(self.service.store.get(sub.id).status, "done")
+
+    def test_invalid_notify_mode_rejected(self):
+        with self.assertRaises(WebError):
+            self.service.create_subscription(
+                form(notify_mode="sometimes"))
+
+    def test_reorder_params_carry_notify_mode(self):
+        sub = self._create_and_verify(notify_mode="incremental")
+        self.assertEqual(sub.reorder_params().get("notify_mode"),
+                         "incremental")
+
+
+class ReleaseChangeMailTest(unittest.TestCase):
+    """定档/改档/撤档告知邮件。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+        self.provider = FakeProvider("maoyan", [], movies=[{
+            "id": "42", "name": "示例大片3", "release_date": "",
+            "versions": [], "status_label": "待定档"}])
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _create_and_verify(self):
+        sub = self.service.create_subscription(form(
+            movie_title="示例大片3", movie_id="42",
+            mode="release_day", date="", date_to=""))
+        self.service.verify(token_from(self.mailer.sent[-1], "verify"))
+        return self.service.store.get(sub.id)
+
+    def _release_mails(self):
+        return [m for m in self.mailer.sent
+                if "已定档" in m["subject"]
+                or "档期变更" in m["subject"]]
+
+    def test_dated_changed_and_withdrawn_each_mail_once(self):
+        sub = self._create_and_verify()
+        self.assertEqual(self._release_mails(), [])
+        # 定档（窗口外，仍等待）：发已定档告知
+        self.provider.movies[0]["release_date"] = "2027-12-17"
+        self.service._refresh_release_dates([sub], force=True)
+        self.assertEqual(len(self._release_mails()), 1)
+        self.assertIn("已定档 2027-12-17",
+                      self._release_mails()[0]["subject"])
+        # 无变化再查：不重复发
+        sub = self.service.store.get(sub.id)
+        self.service._refresh_release_dates([sub], force=True)
+        self.assertEqual(len(self._release_mails()), 1)
+        # 改档：发档期变更
+        self.provider.movies[0]["release_date"] = "2027-12-24"
+        self.service._refresh_release_dates([sub], force=True)
+        self.assertEqual(len(self._release_mails()), 2)
+        self.assertIn("上映日改为 2027-12-24",
+                      self._release_mails()[1]["subject"])
+        # 撤档：发待定告知
+        sub = self.service.store.get(sub.id)
+        self.provider.movies[0]["release_date"] = ""
+        self.service._refresh_release_dates([sub], force=True)
+        self.assertEqual(len(self._release_mails()), 3)
+        self.assertIn("待定", self._release_mails()[2]["subject"])
+
+
+class MaoyanApiHealthTest(unittest.TestCase):
+    """猫眼搜索类接口连续失败同样告警 admin，恢复发恢复通知。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+        self.provider = FakeProvider("maoyan", [], movies_error=True)
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer, admin_email="admin@example.com",
+            failure_alert_threshold=3)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _alerts(self):
+        return [m for m in self.mailer.sent
+                if m["to"] == "admin@example.com"]
+
+    def test_search_failures_alert_and_recovery(self):
+        for _ in range(2):
+            with self.assertRaises(WebError):
+                self.service.search_movies("letmein", "示例大片", 20)
+        self.assertEqual(self._alerts(), [])
+        with self.assertRaises(WebError):
+            self.service.search_movies("letmein", "示例大片", 20)
+        self.assertEqual(len(self._alerts()), 1)
+        self.assertIn("猫眼搜索/排片接口", self._alerts()[0]["subject"])
+        # 持续失败只告警一次
+        with self.assertRaises(WebError):
+            self.service.search_movies("letmein", "示例大片", 20)
+        self.assertEqual(len(self._alerts()), 1)
+        # 恢复：重置 + 恢复通知
+        self.provider.movies_error = False
+        self.service.search_movies("letmein", "复仇者联盟5", 20)
+        self.assertEqual(len(self._alerts()), 2)
+        self.assertIn("已恢复", self._alerts()[1]["subject"])
+
+
+class RememberFormPageTest(unittest.TestCase):
+    def test_page_remembers_last_choices_locally(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        service = make_service(tmp.name)
+        page = render_page(service.config)
+        self.assertIn("localStorage", page)
+        self.assertIn("增量通知", page)
+        self.assertIn('name="notify_mode"', page)

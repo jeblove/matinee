@@ -2,6 +2,10 @@
 
 状态机：pending（待邮箱验证）-> active（监测中）-> done（已通知，
 一次性订阅结束）/ cancelled（用户取消）/ expired（过了目标日期）。
+通知方式 notify_mode：once（一次性，首批匹配场次通知后结束）或
+incremental（增量：只通知未通知过的新增匹配场次，订阅保持 active
+直到目标日期过完或用户取消；已通知场次标识存 notified_keys_json，
+防分批放票时重复通知同一场）。
 未验证订阅超过 verify_ttl 直接删除。验证/取消 token 只存 sha256
 哈希，原文只出现在发给用户的邮件链接里。
 
@@ -61,6 +65,9 @@ class Subscription:
     release_date: str = ""             # 已知上映日 YYYY-MM-DD，空=待定档
     include_preview: bool = False      # 上映首日含提前点映（目标范围
     #                                    提前到上映日前 13 天起）
+    notify_mode: str = "once"          # once=一次性 / incremental=增量
+    notified_keys: list[str] = field(default_factory=list)
+    #                                    增量模式已通知场次标识（去重用）
     time_from: str = ""                # HH:MM，可选
     time_to: str = ""                  # HH:MM，可选
     version_keywords: list[str] = field(default_factory=list)
@@ -118,6 +125,8 @@ class Subscription:
                   "seat_zone": self.seat_zone}
         if self.include_preview:
             params["include_preview"] = "1"
+        if self.notify_mode == "incremental":
+            params["notify_mode"] = "incremental"
         for src in self.sources:
             if src.get("provider") == "maoyan":
                 params["cinema_id"] = str(src.get("cinema_id") or "")
@@ -135,6 +144,8 @@ class Subscription:
             bits.append("语言:" + "/".join(self.language_keywords))
         if self.seat_zone:
             bits.append(f"区域:{self.seat_zone}")
+        if self.notify_mode == "incremental":
+            bits.append("增量通知")
         return " ".join(bits)
 
 
@@ -187,6 +198,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     movie_id TEXT NOT NULL DEFAULT '',
     release_date TEXT NOT NULL DEFAULT '',
     include_preview INTEGER NOT NULL DEFAULT 0,
+    notify_mode TEXT NOT NULL DEFAULT 'once',
+    notified_keys_json TEXT NOT NULL DEFAULT '[]',
     time_from TEXT NOT NULL DEFAULT '',
     time_to TEXT NOT NULL DEFAULT '',
     version_keywords_json TEXT NOT NULL DEFAULT '[]',
@@ -291,6 +304,14 @@ class SubscriptionStore:
             self._conn.execute(
                 "ALTER TABLE subscriptions ADD COLUMN include_preview "
                 "INTEGER NOT NULL DEFAULT 0")
+        if "notify_mode" not in cols:
+            self._conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN notify_mode "
+                "TEXT NOT NULL DEFAULT 'once'")
+        if "notified_keys_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN "
+                "notified_keys_json TEXT NOT NULL DEFAULT '[]'")
         if "mode" not in cols:
             self._conn.execute(
                 "ALTER TABLE subscriptions ADD COLUMN mode "
@@ -315,16 +336,18 @@ class SubscriptionStore:
             self._conn.execute(
                 "INSERT INTO subscriptions (id,email,status,cinema_name,"
                 "sources_json,movie_title,date,date_from,date_to,"
-                "mode,movie_id,release_date,include_preview,time_from,time_to,"
+                "mode,movie_id,release_date,include_preview,notify_mode,"
+                "notified_keys_json,time_from,time_to,"
                 "version_keywords_json,language_keywords_json,seat_zone,"
                 "verify_token_hash,cancel_token_hash,invite_hash,ip,"
                 "created_at,verified_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sub.id, sub.email, sub.status, sub.cinema_name,
                  json.dumps(sub.sources, ensure_ascii=False),
                  sub.movie_title, sub.date_from, sub.date_from,
                  sub.date_to, sub.mode, sub.movie_id, sub.release_date,
-                 1 if sub.include_preview else 0,
+                 1 if sub.include_preview else 0, sub.notify_mode,
+                 json.dumps(sub.notified_keys, ensure_ascii=False),
                  sub.time_from, sub.time_to,
                  json.dumps(sub.version_keywords, ensure_ascii=False),
                  json.dumps(sub.language_keywords, ensure_ascii=False),
@@ -345,6 +368,8 @@ class SubscriptionStore:
             mode=row["mode"] or "date", movie_id=row["movie_id"],
             release_date=row["release_date"],
             include_preview=bool(row["include_preview"]),
+            notify_mode=row["notify_mode"] or "once",
+            notified_keys=json.loads(row["notified_keys_json"] or "[]"),
             invite_hash=row["invite_hash"],
             time_from=row["time_from"], time_to=row["time_to"],
             version_keywords=json.loads(row["version_keywords_json"]),
@@ -376,7 +401,8 @@ class SubscriptionStore:
         allowed = {"status", "verified_at", "notified_at",
                    "notified_summary", "date", "date_from", "date_to",
                    "mode", "movie_id", "release_date",
-                   "include_preview"}
+                   "include_preview", "notify_mode",
+                   "notified_keys_json"}
         items = [(k, v) for k, v in fields.items() if k in allowed]
         if not items:
             return
@@ -394,20 +420,22 @@ class SubscriptionStore:
                       seat_zone: str, mode: str = "date",
                       movie_id: str = "",
                       release_date: str = "",
-                      include_preview: bool = False) -> None:
+                      include_preview: bool = False,
+                      notify_mode: str = "once") -> None:
         """修改订阅内容（状态/邮箱/token 不动）。"""
         with self._lock:
             self._conn.execute(
                 "UPDATE subscriptions SET cinema_name=?,sources_json=?,"
                 "movie_title=?,date=?,date_from=?,date_to=?,mode=?,"
                 "movie_id=?,release_date=?,include_preview=?,"
+                "notify_mode=?,"
                 "time_from=?,time_to=?,version_keywords_json=?,"
                 "language_keywords_json=?,seat_zone=? WHERE id=?",
                 (cinema_name,
                  json.dumps(sources, ensure_ascii=False), movie_title,
                  date_from, date_from, date_to, mode, movie_id,
                  release_date, 1 if include_preview else 0,
-                 time_from, time_to,
+                 notify_mode, time_from, time_to,
                  json.dumps(version_keywords, ensure_ascii=False),
                  json.dumps(language_keywords, ensure_ascii=False),
                  seat_zone, sub_id))

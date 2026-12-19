@@ -425,6 +425,8 @@ def render_my_page(email: str, subs: list, token: str,
             rows.append(("语言", " / ".join(sub.language_keywords)))
         if sub.seat_zone:
             rows.append(("座位区域", sub.seat_zone))
+        if sub.notify_mode == "incremental":
+            rows.append(("通知方式", "增量通知新增场次"))
         rows.append(("创建时间",
                      sub.created_at[:16].replace("T", " ")))
         details = "".join(
@@ -556,6 +558,15 @@ def render_edit_page(config: WebConfig, sub, token: str) -> str:
 <select id="zone">{''.join(zone_options)}</select>
 <input id="zone_custom" placeholder="如 G14:I23" value="{esc(zone_custom)}"
  style="display:{'block' if zone_custom else 'none'};margin-top:8px">
+<label>通知方式</label>
+<div class="result">
+<label><input type="radio" name="notify_mode" value="once"
+{" checked" if sub.notify_mode != "incremental" else ""}>
+<span>一次性<span class="addr">首批匹配场次开票通知后订阅结束</span></span></label>
+<label><input type="radio" name="notify_mode" value="incremental"
+{" checked" if sub.notify_mode == "incremental" else ""}>
+<span>增量通知<span class="addr">之后新增的匹配场次继续通知，直到目标日期过完</span></span></label>
+</div>
 <input type="hidden" name="seat_zone" id="seat_zone">
 <input type="hidden" name="cinema_id" id="cinema_id">
 <input type="hidden" name="cinema_name" id="cinema_name">
@@ -863,7 +874,8 @@ def render_page(config: WebConfig) -> str:
 <main class="card">
 <h1>Matinee</h1>
 <p class="sub">影院场次提醒：选择影院与电影，再选指定日期或上映首日，
-场次开放购票后第一时间邮件通知您。一次性订阅，通知后自动结束，无需注册账号。</p>
+场次开放购票后第一时间邮件通知您。默认一次性订阅，也可选增量通知
+持续接收新增场次；无需注册账号。</p>
 <form id="f">
 <label>邀请码</label>
 <input id="invite" required autocomplete="off" placeholder="向管理员索取">
@@ -944,11 +956,19 @@ def render_page(config: WebConfig) -> str:
 <option>后排中间区</option><option>前排区</option><option>后排区</option>
 <option value="__custom__">自定义坐标…</option></select>
 <input id="zone_custom" placeholder="如 G14:I23" style="display:none;margin-top:8px">
+<label>通知方式</label>
+<div class="result" id="notify_pick">
+<label><input type="radio" name="notify_mode" value="once" checked>
+<span>一次性<span class="addr">首批匹配场次开票通知后订阅结束</span></span></label>
+<label><input type="radio" name="notify_mode" value="incremental">
+<span>增量通知<span class="addr">分批放票时，之后新增的匹配场次继续通知，直到目标日期过完</span></span></label>
+</div>
 {captcha_block}
 <button type="submit" id="submit">订阅场次提醒</button>
 <div id="msg"></div>
 <p class="hint">提交后我们将向您的邮箱发送验证邮件，点击链接确认后订阅生效；
 验证邮件内附取消链接。时间范围按电影<b>开场时间</b>匹配。</p>
+<p class="hint" id="remember_hint"></p>
 </form>
 <h2>查询我的订阅</h2>
 <p class="sub">填写订阅时用的邮箱（邀请码用上方填写的），我们会发送
@@ -1078,7 +1098,6 @@ const refreshOptions=()=>{{
     $('language').placeholder=enabled?'如 原版':'先选电影';
     if(!enabled){{
       optionsSeq++;earliestCinemaDate='';updateDateLimits();
-      $('version').value='';$('language').value='';
       fillOptions('version_options',[]);
       fillOptions('language_options',[]);
       $('options_hint').textContent='';
@@ -1218,7 +1237,10 @@ $('movie').addEventListener('input',()=>{{
         }};
       }});
     }}catch(e){{
-      if(seq===movieSeq)$('movie_hint').textContent=e.message;
+      if(seq===movieSeq)$('movie_hint').textContent=e.message+
+        (currentMode()==='release_day'
+          ?'。上映首日订阅依赖电影搜索跟踪定档，请稍后再试'
+          :'。可手动输入完整片名继续订阅（指定日期模式）');
     }}
   }},400);
 }});
@@ -1284,7 +1306,8 @@ $('search').onclick=async()=>{{
     msg('选好影院后填下面信息提交',true);
     syncClearButtons();
     refreshOptions();
-  }}catch(e){{msg(e.message,false);}}
+  }}catch(e){{msg(e.message+
+    '。影院搜索暂时不可用时，预置影院仍可直接选择订阅',false);}}
   $('search').disabled=false;
 }};
 // ---- 算术验证码（一次性，提交后无论成败都换一题）----
@@ -1306,6 +1329,80 @@ if(CAPTCHA_ENABLED){{
   $('captcha_refresh').onclick=()=>loadCaptcha('captcha');
   $('query_captcha_refresh').onclick=()=>loadCaptcha('query_captcha');
 }}
+// 记住上次选择：订阅成功后把邀请码/邮箱/影院/方式/时间/版本等
+// 存本机浏览器 localStorage，下次打开自动填（不存电影/日期/验证码，
+// 不上传服务端）。一键再订参数优先于记住的值（其 IIFE 在后面执行）。
+const REMEMBER_KEY='matinee-remember-v1';
+function rememberForm(){{
+  try{{
+    const picked=document.querySelector('input[name=cinema]:checked');
+    localStorage.setItem(REMEMBER_KEY,JSON.stringify({{
+      invite:$('invite').value.trim(),email:$('email').value.trim(),
+      preset:$('preset').value,city:$('city').value,
+      city_id:$('city_id').value.trim(),
+      cinema_id:picked?picked.value:'',
+      cinema_name:picked?picked.dataset.name:'',
+      mode:currentMode(),
+      include_preview:$('include_preview').checked,
+      notify_mode:document.querySelector(
+        'input[name=notify_mode]:checked')?.value||'once',
+      time_from:$('time_from').value,time_to:$('time_to').value,
+      version:$('version').value.trim(),
+      language:$('language').value.trim(),
+      zone:$('zone').value,zone_custom:$('zone_custom').value.trim()}}));
+  }}catch(e){{/* localStorage 不可用则静默跳过 */}}
+}}
+(()=>{{
+  let saved=null;
+  try{{saved=JSON.parse(localStorage.getItem(REMEMBER_KEY)||'null');}}
+  catch(e){{saved=null;}}
+  if(!saved||typeof saved!=='object')return;
+  if(saved.invite)$('invite').value=saved.invite;
+  if(saved.email){{$('email').value=saved.email;
+    $('query_email').value=saved.email;}}
+  if(saved.city&&[...$('city').options].some(o=>o.value===saved.city))
+    $('city').value=saved.city;
+  if(saved.city_id)$('city_id').value=saved.city_id;
+  const preset=$('preset');
+  if(saved.preset&&preset&&
+     [...preset.options].some(o=>o.value===saved.preset)){{
+    preset.value=saved.preset;
+    preset.dispatchEvent(new Event('change'));
+  }}else if(saved.cinema_id&&saved.cinema_name){{
+    $('cinemas').innerHTML=
+      `<label><input type="radio" name="cinema" value="${{esc(saved.cinema_id)}}"
+        data-name="${{esc(saved.cinema_name)}}" checked>
+        <span>${{esc(saved.cinema_name)}}</span></label>`;
+  }}
+  if(saved.mode==='release_day'){{
+    document.querySelector('input[name=mode][value=release_day]').checked=true;
+    syncMode();
+  }}
+  if(saved.include_preview)$('include_preview').checked=true;
+  if(saved.notify_mode==='incremental')
+    document.querySelector(
+      'input[name=notify_mode][value=incremental]').checked=true;
+  for(const id of ['time_from','time_to'])
+    if(saved[id])$(id).value=saved[id];
+  if(saved.version)$('version').value=saved.version;
+  if(saved.language)$('language').value=saved.language;
+  if(saved.zone&&[...$('zone').options].some(o=>o.value===saved.zone)){{
+    $('zone').value=saved.zone;
+    if(saved.zone==='__custom__'){{
+      $('zone_custom').style.display='block';
+      $('zone_custom').value=saved.zone_custom||'';
+    }}
+  }}
+  $('remember_hint').innerHTML=
+    '已填入上次订阅的邀请码/邮箱/影院等（只存本机浏览器）。'+
+    '<button type="button" class="clear-link" id="remember_clear">'+
+    '清除记住的信息</button>';
+  $('remember_clear').onclick=()=>{{
+    try{{localStorage.removeItem(REMEMBER_KEY);}}catch(e){{}}
+    $('remember_hint').textContent='已清除，下次打开不再自动填入。';
+  }};
+  syncClearButtons();
+}})();
 // 一键再订预填：通知邮件/查询页链接带参数进来，预填影院/电影/
 // 方式/版本等条件，邀请码、邮箱、日期仍由用户填。
 (()=>{{
@@ -1327,6 +1424,9 @@ if(CAPTCHA_ENABLED){{
     syncMode();
   }}
   if(q.get('include_preview'))$('include_preview').checked=true;
+  if(q.get('notify_mode')==='incremental')
+    document.querySelector(
+      'input[name=notify_mode][value=incremental]').checked=true;
   for(const id of ['time_from','time_to'])
     if(q.get(id))$(id).value=q.get(id);
   if(q.get('version_keywords')){{
@@ -1357,6 +1457,8 @@ $('f').onsubmit=async(e)=>{{
     city_id:$('city_id').value.trim()||$('city').value,
     movie_title:$('movie').value.trim(),movie_id:pickedMovieId,
     mode:currentMode(),include_preview:$('include_preview').checked?'1':'',
+    notify_mode:document.querySelector(
+      'input[name=notify_mode]:checked')?.value||'once',
     date:$('date').value,
     date_to:$('date_to').value,
     time_from:$('time_from').value,time_to:$('time_to').value,
@@ -1370,6 +1472,7 @@ $('f').onsubmit=async(e)=>{{
       headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}});
     const d=await r.json();
     if(!r.ok)throw new Error(d.error||'提交失败');
+    rememberForm();
     msg('✅ '+d.message+'（'+d.target+'）',true);
   }}catch(err){{msg(err.message,false);}}
   $('submit').disabled=false;
