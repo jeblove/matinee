@@ -59,6 +59,8 @@ class Subscription:
     mode: str = "date"                 # date=指定日期 / release_day=上映首日
     movie_id: str = ""                 # 猫眼电影 id（上映首日按它查定档）
     release_date: str = ""             # 已知上映日 YYYY-MM-DD，空=待定档
+    include_preview: bool = False      # 上映首日含提前点映（目标范围
+    #                                    提前到上映日前 13 天起）
     time_from: str = ""                # HH:MM，可选
     time_to: str = ""                  # HH:MM，可选
     version_keywords: list[str] = field(default_factory=list)
@@ -90,14 +92,37 @@ class Subscription:
         """单日显示单日，范围显示「开始 至 结束」；
         上映首日带方式说明，等待中显示预计上映日或待定档。"""
         if self.mode == "release_day":
+            suffix = "含提前点映" if self.include_preview else ""
             if self.date_from:
-                return f"上映首日 {self.date_from}"
+                rel = self.release_date or self.date_to
+                return (f"上映首日 {rel}（{suffix}）" if suffix
+                        else f"上映首日 {self.date_from}")
             if self.release_date:
-                return f"上映首日（预计 {self.release_date}）"
-            return "上映首日（待定档）"
+                return (f"上映首日（预计 {self.release_date}"
+                        f"{'，' + suffix if suffix else ''}）")
+            return f"上映首日（待定档{'，' + suffix if suffix else ''}）"
         if self.date_to and self.date_to != self.date_from:
             return f"{self.date_from} 至 {self.date_to}"
         return self.date_from
+
+    def reorder_params(self) -> dict[str, str]:
+        """一键再订预填参数（不含邀请码/邮箱/日期）。"""
+        params = {"cinema_name": self.cinema_name,
+                  "movie_title": self.movie_title,
+                  "mode": self.mode,
+                  "time_from": self.time_from,
+                  "time_to": self.time_to,
+                  "version_keywords": "/".join(self.version_keywords),
+                  "language_keywords": "/".join(
+                      self.language_keywords),
+                  "seat_zone": self.seat_zone}
+        if self.include_preview:
+            params["include_preview"] = "1"
+        for src in self.sources:
+            if src.get("provider") == "maoyan":
+                params["cinema_id"] = str(src.get("cinema_id") or "")
+                break
+        return {k: v for k, v in params.items() if v}
 
     def describe(self) -> str:
         bits = [self.cinema_name, f"《{self.movie_title}》",
@@ -161,6 +186,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     mode TEXT NOT NULL DEFAULT 'date',
     movie_id TEXT NOT NULL DEFAULT '',
     release_date TEXT NOT NULL DEFAULT '',
+    include_preview INTEGER NOT NULL DEFAULT 0,
     time_from TEXT NOT NULL DEFAULT '',
     time_to TEXT NOT NULL DEFAULT '',
     version_keywords_json TEXT NOT NULL DEFAULT '[]',
@@ -261,6 +287,10 @@ class SubscriptionStore:
                 self._conn.execute(
                     f"ALTER TABLE subscriptions ADD COLUMN {col} "
                     "TEXT NOT NULL DEFAULT ''")
+        if "include_preview" not in cols:
+            self._conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN include_preview "
+                "INTEGER NOT NULL DEFAULT 0")
         if "mode" not in cols:
             self._conn.execute(
                 "ALTER TABLE subscriptions ADD COLUMN mode "
@@ -285,15 +315,16 @@ class SubscriptionStore:
             self._conn.execute(
                 "INSERT INTO subscriptions (id,email,status,cinema_name,"
                 "sources_json,movie_title,date,date_from,date_to,"
-                "mode,movie_id,release_date,time_from,time_to,"
+                "mode,movie_id,release_date,include_preview,time_from,time_to,"
                 "version_keywords_json,language_keywords_json,seat_zone,"
                 "verify_token_hash,cancel_token_hash,invite_hash,ip,"
                 "created_at,verified_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sub.id, sub.email, sub.status, sub.cinema_name,
                  json.dumps(sub.sources, ensure_ascii=False),
                  sub.movie_title, sub.date_from, sub.date_from,
                  sub.date_to, sub.mode, sub.movie_id, sub.release_date,
+                 1 if sub.include_preview else 0,
                  sub.time_from, sub.time_to,
                  json.dumps(sub.version_keywords, ensure_ascii=False),
                  json.dumps(sub.language_keywords, ensure_ascii=False),
@@ -313,6 +344,7 @@ class SubscriptionStore:
             date_to=row["date_to"] or row["date_from"] or row["date"],
             mode=row["mode"] or "date", movie_id=row["movie_id"],
             release_date=row["release_date"],
+            include_preview=bool(row["include_preview"]),
             invite_hash=row["invite_hash"],
             time_from=row["time_from"], time_to=row["time_to"],
             version_keywords=json.loads(row["version_keywords_json"]),
@@ -343,7 +375,8 @@ class SubscriptionStore:
     def update(self, sub_id: str, **fields: Any) -> None:
         allowed = {"status", "verified_at", "notified_at",
                    "notified_summary", "date", "date_from", "date_to",
-                   "mode", "movie_id", "release_date"}
+                   "mode", "movie_id", "release_date",
+                   "include_preview"}
         items = [(k, v) for k, v in fields.items() if k in allowed]
         if not items:
             return
@@ -360,19 +393,21 @@ class SubscriptionStore:
                       language_keywords: list[str],
                       seat_zone: str, mode: str = "date",
                       movie_id: str = "",
-                      release_date: str = "") -> None:
+                      release_date: str = "",
+                      include_preview: bool = False) -> None:
         """修改订阅内容（状态/邮箱/token 不动）。"""
         with self._lock:
             self._conn.execute(
                 "UPDATE subscriptions SET cinema_name=?,sources_json=?,"
                 "movie_title=?,date=?,date_from=?,date_to=?,mode=?,"
-                "movie_id=?,release_date=?,"
+                "movie_id=?,release_date=?,include_preview=?,"
                 "time_from=?,time_to=?,version_keywords_json=?,"
                 "language_keywords_json=?,seat_zone=? WHERE id=?",
                 (cinema_name,
                  json.dumps(sources, ensure_ascii=False), movie_title,
                  date_from, date_from, date_to, mode, movie_id,
-                 release_date, time_from, time_to,
+                 release_date, 1 if include_preview else 0,
+                 time_from, time_to,
                  json.dumps(version_keywords, ensure_ascii=False),
                  json.dumps(language_keywords, ensure_ascii=False),
                  seat_zone, sub_id))

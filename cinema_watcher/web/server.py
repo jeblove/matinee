@@ -32,7 +32,7 @@ import json
 import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from .. import __version__
 from .config import WebConfig
@@ -410,7 +410,9 @@ def render_my_page(email: str, subs: list, token: str,
     items = []
     for sub in subs:
         rows = [("影院", sub.cinema_name),
-                ("订阅方式", "上映首日" if sub.mode == "release_day"
+                ("订阅方式", "上映首日（含提前点映）"
+                 if sub.mode == "release_day" and sub.include_preview
+                 else "上映首日" if sub.mode == "release_day"
                  else "指定日期"),
                 ("日期", sub.date_label)]
         if sub.time_from or sub.time_to:
@@ -427,16 +429,19 @@ def render_my_page(email: str, subs: list, token: str,
                      sub.created_at[:16].replace("T", " ")))
         details = "".join(
             f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in rows)
-        cancel = ""
-        if sub.status in ("pending", "active"):
-            cancel = f"""
+        reorder = "/?" + urlencode(sub.reorder_params())
+        cancel = f"""
 <div class="actions">
+<a class="edit-link" href="{esc(reorder)}">一键再订</a>"""
+        if sub.status in ("pending", "active"):
+            cancel += f"""
 <a class="edit-link" href="/my/edit?token={quote(token)}&amp;sub_id={esc(sub.id)}">修改</a>
 <form method="post" action="/my/cancel"
  onsubmit="return confirm('确认取消这条订阅？')">
 <input type="hidden" name="token" value="{esc(token)}">
 <input type="hidden" name="sub_id" value="{esc(sub.id)}">
-<button type="submit" class="cancel">取消订阅</button></form></div>"""
+<button type="submit" class="cancel">取消订阅</button></form>"""
+        cancel += "</div>"
         items.append(f"""
 <section class="sub-item">
 <div class="head"><div class="title">《{esc(sub.movie_title)}》</div>
@@ -526,6 +531,9 @@ def render_edit_page(config: WebConfig, sub, token: str) -> str:
 {" checked" if sub.mode == "release_day" else ""}>
 <span>上映首日<span class="addr">不用选日期，定档后自动监测上映首日场次</span></span></label>
 </div>
+<label id="preview_row"><input type="checkbox" name="include_preview"
+ value="1"{" checked" if sub.include_preview else ""}> 含提前点映
+<span class="opt">上映日前两周内有点映场次开票也通知</span></label>
 <div class="row" id="date_row"><div><label>开始日期</label>
 <input name="date_from" id="date_from" type="date"
 {" required" if sub.mode != "release_day" else ""}
@@ -566,6 +574,7 @@ const syncMode=()=>{{
     document.querySelector('input[name=mode]:checked')?.value
     ==='release_day';
   $('date_row').style.display=releaseDay?'none':'';
+  $('preview_row').style.display=releaseDay?'':'none';
   $('date_from').required=!releaseDay;
 }};
 document.querySelectorAll('input[name=mode]').forEach(el=>
@@ -885,8 +894,11 @@ def render_page(config: WebConfig) -> str:
 <label><input type="radio" name="mode" value="date" checked>
 <span>指定日期<span class="addr">自己选日期范围</span></span></label>
 <label><input type="radio" name="mode" value="release_day">
-<span>上映首日<span class="addr">不用选日期，定档后自动监测上映首日场次（不含提前点映）</span></span></label>
+<span>上映首日<span class="addr">不用选日期，定档后自动监测上映首日场次</span></span></label>
 </div>
+<label id="preview_row" style="display:none"><input type="checkbox"
+ id="include_preview"> 含提前点映
+<span class="opt">上映日前两周内有点映场次开票也通知</span></label>
 <div class="hint" id="mode_hint"></div>
 <div class="row" id="date_row"><div><label>开始日期</label>
 <div class="field"><input id="date" type="date" required>
@@ -969,6 +981,7 @@ const currentMode=()=>
 const syncMode=()=>{{
   const releaseDay=currentMode()==='release_day';
   $('date_row').style.display=releaseDay?'none':'';
+  $('preview_row').style.display=releaseDay?'':'none';
   $('date').required=!releaseDay;
   $('mode_hint').textContent=releaseDay
     ?'上映首日订阅：电影未定档也可以订，定档且进入可订窗口后'
@@ -1287,6 +1300,46 @@ if(CAPTCHA_ENABLED){{
   $('captcha_refresh').onclick=()=>loadCaptcha('captcha');
   $('query_captcha_refresh').onclick=()=>loadCaptcha('query_captcha');
 }}
+// 一键再订预填：通知邮件/查询页链接带参数进来，预填影院/电影/
+// 方式/版本等条件，邀请码、邮箱、日期仍由用户填。
+(()=>{{
+  const q=new URLSearchParams(location.search);
+  if(!q.get('movie_title')&&!q.get('cinema_name'))return;
+  const preset=$('preset');
+  if(preset&&[...preset.options].some(o=>o.value===q.get('cinema_name'))){{
+    preset.value=q.get('cinema_name');
+    preset.dispatchEvent(new Event('change'));
+  }}else if(q.get('cinema_id')){{
+    $('cinemas').innerHTML=
+      `<label><input type="radio" name="cinema" value="${{esc(q.get('cinema_id'))}}"
+        data-name="${{esc(q.get('cinema_name')||'')}}" checked>
+        <span>${{esc(q.get('cinema_name')||'')}}</span></label>`;
+  }}
+  if(q.get('movie_title'))$('movie').value=q.get('movie_title');
+  if(q.get('mode')==='release_day'){{
+    document.querySelector('input[name=mode][value=release_day]').checked=true;
+    syncMode();
+  }}
+  if(q.get('include_preview'))$('include_preview').checked=true;
+  for(const id of ['time_from','time_to'])
+    if(q.get(id))$(id).value=q.get(id);
+  if(q.get('version_keywords')){{
+    $('version').disabled=false;
+    $('version').value=q.get('version_keywords');}}
+  if(q.get('language_keywords')){{
+    $('language').disabled=false;
+    $('language').value=q.get('language_keywords');}}
+  const zone=q.get('seat_zone');
+  if(zone){{
+    if([...$('zone').options].some(o=>o.value===zone))$('zone').value=zone;
+    else{{$('zone').value='__custom__';
+      $('zone_custom').style.display='block';
+      $('zone_custom').value=zone;}}
+  }}
+  msg('已按上次订阅预填，填邀请码和邮箱'
+    +(currentMode()==='release_day'?'':'、选日期')+'即可提交',true);
+  syncClearButtons();
+}})();
 $('f').onsubmit=async(e)=>{{
   e.preventDefault();
   const picked=document.querySelector('input[name=cinema]:checked');
@@ -1297,7 +1350,8 @@ $('f').onsubmit=async(e)=>{{
     cinema_id:picked?picked.value:'',cinema_name:picked?picked.dataset.name:'',
     city_id:$('city_id').value.trim()||$('city').value,
     movie_title:$('movie').value.trim(),movie_id:pickedMovieId,
-    mode:currentMode(),date:$('date').value,
+    mode:currentMode(),include_preview:$('include_preview').checked?'1':'',
+    date:$('date').value,
     date_to:$('date_to').value,
     time_from:$('time_from').value,time_to:$('time_to').value,
     version_keywords:$('version').value.trim(),

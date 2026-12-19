@@ -19,6 +19,7 @@ import re
 import secrets
 import sqlite3
 import threading
+from urllib.parse import urlencode
 from datetime import date, datetime, time, timedelta
 from typing import Any, Callable
 
@@ -391,6 +392,21 @@ class SubscriptionService:
             raise WebError("验证码不正确或已过期，请刷新验证码后重试")
 
     # ---- 订阅内容校验（新建/修改共用；不含邀请码/邮箱/限流）----
+    # 含提前点映时目标范围提前的天数（范围共 14 天，封顶防逐日
+    # 查询的官网线请求爆炸；点映一般提前一周内）
+    PREVIEW_LEAD_DAYS = 13
+
+    def _release_window(self, release, today,
+                        include_preview: bool) -> tuple[str, str]:
+        """上映首日落地范围：单日，或含点映时上映日前 13 天至上映日
+        （开始不早于今天）。"""
+        if not include_preview:
+            target = max(release, today)
+            return target.isoformat(), target.isoformat()
+        start = max(today, release - timedelta(
+            days=self.PREVIEW_LEAD_DAYS))
+        return start.isoformat(), max(release, today).isoformat()
+
     def _validate_subscription_form(self, form: dict,
                                     keep: Subscription | None = None
                                     ) -> dict:
@@ -414,6 +430,9 @@ class SubscriptionService:
             or (keep.mode if keep is not None else "date")
         if mode not in ("date", "release_day"):
             raise WebError("订阅方式不正确")
+        include_preview = mode == "release_day" and str(
+            form.get("include_preview") or "").strip().lower() \
+            in ("1", "true", "on", "yes")
 
         movie_title = str(form.get("movie_title", "")).strip()
         if not movie_title or len(movie_title) > 100:
@@ -441,7 +460,8 @@ class SubscriptionService:
                     "上映首日已过，请改用指定日期订阅")
             if release is not None and release <= today + timedelta(
                     days=self.config.max_days_ahead):
-                date_from_str = date_to_str = release.isoformat()
+                date_from_str, date_to_str = self._release_window(
+                    release, today, include_preview)
             else:
                 date_from_str = date_to_str = ""  # 等待定档/进窗口
         else:
@@ -494,6 +514,7 @@ class SubscriptionService:
             "date_from": date_from_str, "date_to": date_to_str,
             "mode": mode, "movie_id": movie_id,
             "release_date": release.isoformat() if release else "",
+            "include_preview": include_preview,
             "time_from": time_from, "time_to": time_to,
             "version_keywords": _split_keywords(
                 form.get("version_keywords")),
@@ -1002,10 +1023,13 @@ class SubscriptionService:
                         f"{src['booking_url']}")
             if not s.sources and s.booking_url:
                 lines.append(f"  购票：{s.booking_url}")
+        reorder = (f"{self.config.public_base_url}/?"
+                   + urlencode(sub.reorder_params()))
         lines += ["",
                   "热门场次座位售出较快，建议尽快前往购票页选座。",
                   "本次为一次性订阅，通知后已自动结束；"
-                  "如需监测其他场次，欢迎重新订阅。", "", "Matinee"]
+                  "如需监测其他场次，可一键再订（已预填影院/电影/"
+                  f"版本等条件）：{reorder}", "", "Matinee"]
         return "\n".join(lines) + "\n"
 
     def next_poll_interval_seconds(self) -> int:
@@ -1123,8 +1147,8 @@ class SubscriptionService:
                         days=self.config.max_days_ahead):
                     new_from = new_to = ""
                 else:
-                    target = max(release, today)
-                    new_from = new_to = target.isoformat()
+                    new_from, new_to = self._release_window(
+                        release, today, sub.include_preview)
                 new_release = release.isoformat() if release else ""
                 if (sub.release_date, sub.date_from, sub.date_to) == \
                         (new_release, new_from, new_to):

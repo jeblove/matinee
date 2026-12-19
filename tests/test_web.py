@@ -1767,3 +1767,55 @@ class VerifiedPairTest(unittest.TestCase):
         self._verify_last()
         second = self._create(date="2026-12-22")
         self.assertEqual(second.status, "pending")
+
+
+class IncludePreviewTest(unittest.TestCase):
+    """上映首日含提前点映：目标范围提前至上映日前 13 天。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+        # 上映日 2026-12-31，点映场 12-27
+        self.provider = FakeProvider("maoyan", [
+            show(movie_title="示例大片3",
+                 start_time=datetime(2026, 12, 27, 19, 30,
+                                     tzinfo=TZ))], movies=[{
+                "id": "42", "name": "示例大片3",
+                "release_date": "2026-12-31", "versions": [],
+                "status_label": "预售"}])
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _create_and_verify(self, **kw):
+        base = form(movie_title="示例大片3", movie_id="42",
+                    mode="release_day", date="", date_to="")
+        base.update(kw)
+        sub = self.service.create_subscription(base)
+        token = token_from(self.mailer.sent[-1], "verify")
+        self.service.verify(token)
+        return self.service.store.get(sub.id)
+
+    def test_preview_session_notifies_when_included(self):
+        sub = self._create_and_verify(include_preview="1")
+        self.assertTrue(sub.include_preview)
+        self.assertEqual(sub.date_from, "2026-12-18")
+        self.assertEqual(sub.date_to, "2026-12-31")
+        self.assertIn("含提前点映", sub.date_label)
+        self.service.check_once()
+        done = self.service.store.get(sub.id)
+        self.assertEqual(done.status, "done")
+        self.assertIn("一键再订", self.mailer.sent[-1]["body"])
+        self.assertIn("include_preview=1",
+                      self.mailer.sent[-1]["body"])
+
+    def test_preview_session_ignored_by_default(self):
+        sub = self._create_and_verify()
+        self.assertFalse(sub.include_preview)
+        self.assertEqual(sub.date_from, "2026-12-31")
+        self.service.check_once()
+        self.assertEqual(self.service.store.get(sub.id).status,
+                         "active")
