@@ -74,6 +74,9 @@ class SubscriptionService:
         # 已放票边界：(数据源key, 片名) -> 该源该片已放到的最晚日期，
         # 每轮查询顺带更新，供自适应轮询算「目标日期离边界多远」
         self._horizons: dict[tuple[str, str], date] = {}
+        # 上映首日定档查询节流：猫眼电影 id（无 id 时片名）-> 上次
+        # 查询时间。定档通常提前数月公布，不必每轮盯盘都查猫眼搜索
+        self._release_checked: dict[str, datetime] = {}
 
     def now(self) -> datetime:
         return self._now_fn()
@@ -111,8 +114,22 @@ class SubscriptionService:
                 for r in results[:20] if r.get("id")]
 
     # ---- 电影搜索（猫眼，只含热映/预售/即将上映）----
+    def _maoyan_search_movies(self, keyword: str, city_id: int,
+                              include_undated: bool = False) -> list[dict]:
+        provider = self._provider("maoyan")
+        search = getattr(provider, "search_movies", None)
+        if search is None:
+            raise WebError("猫眼 provider 不支持电影搜索", 500)
+        try:
+            return search(keyword, city_id,
+                          include_undated=include_undated)
+        except TypeError:
+            # 旧 provider 实现不认 include_undated，退回两参调用
+            return search(keyword, city_id)
+
     def search_movies(self, invite_code: str, keyword: str,
-                      city_id: Any) -> list[dict]:
+                      city_id: Any,
+                      include_undated: bool = False) -> list[dict]:
         self._check_invite(invite_code)
         keyword = (keyword or "").strip()
         if len(keyword) < 2:
@@ -121,12 +138,11 @@ class SubscriptionService:
             city_id = int(city_id)
         except (TypeError, ValueError):
             city_id = 20  # 电影搜索对城市不敏感，缺省广州
-        provider = self._provider("maoyan")
-        search = getattr(provider, "search_movies", None)
-        if search is None:
-            raise WebError("猫眼 provider 不支持电影搜索", 500)
         try:
-            results = search(keyword, city_id)
+            results = self._maoyan_search_movies(
+                keyword, city_id, include_undated)
+        except WebError:
+            raise
         except Exception as e:  # noqa: BLE001
             raise WebError(f"电影搜索失败: {e}", 502) from e
         return results[:20]
@@ -216,30 +232,35 @@ class SubscriptionService:
         return cid
 
     def _validate_movie_title(self, movie_title: str,
-                              form: dict) -> dict | None:
+                              form: dict,
+                              include_undated: bool = False) -> dict | None:
         """片名必须是热映/预售/即将上映的真实电影，防填错/填不存在的。
 
         用猫眼电影搜索按片名查，存在同名（精确匹配）才放行，并返回
         命中的电影 dict（供日期下限校验复用 release_date）；
-        搜索接口本身失败（网络异常、provider 不支持等）则 fail-open
-        放行并记日志、返回 None，避免数据源抖动导致用户订不了。
+        表单带 movie_id（下拉点选）时优先按 id 精确匹配，同名多条
+        （如上下部）不会串。include_undated 时待定档条目也算真实
+        电影（上映首日订阅）。搜索接口本身失败（网络异常、provider
+        不支持等）则 fail-open 放行并记日志、返回 None，避免数据源
+        抖动导致用户订不了；上映首日模式拿到 None 时由调用方决定
+        是否拒绝（没有 id 就没法跟踪定档）。
         """
         try:
             city_id = int(form.get("city_id") or 20)
         except (TypeError, ValueError):
             city_id = 20
         try:
-            provider = self._provider("maoyan")
-            search = getattr(provider, "search_movies", None)
-            if search is None:
-                log.warning("maoyan provider 无 search_movies，"
-                            "跳过片名校验: %s", movie_title)
-                return None
-            results = search(movie_title, city_id)
+            results = self._maoyan_search_movies(
+                movie_title, city_id, include_undated)
         except Exception as e:  # noqa: BLE001 - 校验失败不阻断订阅
             log.warning("片名校验搜索失败，放行订阅 %r: %s",
                         movie_title, e)
             return None
+        movie_id = str(form.get("movie_id") or "").strip()
+        if movie_id:
+            for result in results or []:
+                if str(result.get("id") or "") == movie_id:
+                    return result
         for result in results or []:
             if (result.get("name") or "").strip() == movie_title:
                 return result
@@ -375,8 +396,10 @@ class SubscriptionService:
         """校验影院/电影/日期范围/时间/版本/语言/座位区域。
 
         keep 不为空（修改订阅）且表单没给新影院时沿用原影院。
-        日期：date_from（兼容旧字段 date）必填，date_to 可空=单日；
-        上映日/点映下限对开始日期生效。
+        订阅方式 mode：date（指定日期，date_from 必填、date_to
+        可空=单日，上映日/点映下限对开始日期生效）或 release_day
+        （上映首日，不填日期：按猫眼上映日定档，上映日在可订窗口
+        内直接落到首日单日，未定档或太远则等待中、由轮询跟踪）。
         """
         now = self.now()
         if keep is not None and not str(
@@ -386,36 +409,68 @@ class SubscriptionService:
         else:
             cinema_name, sources = self._resolve_cinema(form)
 
+        mode = str(form.get("mode") or "").strip() \
+            or (keep.mode if keep is not None else "date")
+        if mode not in ("date", "release_day"):
+            raise WebError("订阅方式不正确")
+
         movie_title = str(form.get("movie_title", "")).strip()
         if not movie_title or len(movie_title) > 100:
             raise WebError("请填写电影名（100 字以内）")
-        matched_movie = self._validate_movie_title(movie_title, form)
-
-        date_from_str = str(form.get("date_from")
-                            or form.get("date") or "").strip()
-        date_to_str = str(form.get("date_to") or "").strip() \
-            or date_from_str
-        try:
-            date_from = datetime.strptime(
-                date_from_str, "%Y-%m-%d").date()
-            date_to = datetime.strptime(date_to_str, "%Y-%m-%d").date()
-        except ValueError:
-            raise WebError("日期格式应为 YYYY-MM-DD") from None
-        if date_to < date_from:
-            raise WebError("日期范围：结束日期不能早于开始日期")
-        span = (date_to - date_from).days + 1
-        if span > self.config.max_date_range_days:
-            raise WebError(
-                f"日期范围最多 {self.config.max_date_range_days} 天"
-                f"（当前 {span} 天），请缩小范围")
+        matched_movie = self._validate_movie_title(
+            movie_title, form, include_undated=(mode == "release_day"))
+        movie_id = str((matched_movie or {}).get("id") or "")
+        release = self._parse_date(
+            (matched_movie or {}).get("release_date"))
+        if matched_movie is None and keep is not None \
+                and keep.movie_title == movie_title:
+            # 搜索抖动时修改订阅沿用原电影 id/上映日，不丢跟踪
+            movie_id, release = keep.movie_id, self._parse_date(
+                keep.release_date)
         today = now.date()
-        if date_from < today:
-            raise WebError("目标日期已过去")
-        if date_to > today + timedelta(days=self.config.max_days_ahead):
-            raise WebError(
-                f"目标日期太远（最多提前 {self.config.max_days_ahead} 天）")
-        self._validate_movie_date(
-            movie_title, form, date_from, matched_movie)
+
+        if mode == "release_day":
+            if matched_movie is None and not movie_id:
+                raise WebError(
+                    "暂时查不到这部电影的上映信息，"
+                    "请稍后再试或改用指定日期订阅", 502)
+            if release is not None and release < today:
+                raise WebError(
+                    f"《{movie_title}》已于 {release.isoformat()} 上映，"
+                    "上映首日已过，请改用指定日期订阅")
+            if release is not None and release <= today + timedelta(
+                    days=self.config.max_days_ahead):
+                date_from_str = date_to_str = release.isoformat()
+            else:
+                date_from_str = date_to_str = ""  # 等待定档/进窗口
+        else:
+            date_from_str = str(form.get("date_from")
+                                or form.get("date") or "").strip()
+            date_to_str = str(form.get("date_to") or "").strip() \
+                or date_from_str
+            try:
+                date_from = datetime.strptime(
+                    date_from_str, "%Y-%m-%d").date()
+                date_to = datetime.strptime(
+                    date_to_str, "%Y-%m-%d").date()
+            except ValueError:
+                raise WebError("日期格式应为 YYYY-MM-DD") from None
+            if date_to < date_from:
+                raise WebError("日期范围：结束日期不能早于开始日期")
+            span = (date_to - date_from).days + 1
+            if span > self.config.max_date_range_days:
+                raise WebError(
+                    f"日期范围最多 {self.config.max_date_range_days} 天"
+                    f"（当前 {span} 天），请缩小范围")
+            if date_from < today:
+                raise WebError("目标日期已过去")
+            if date_to > today + timedelta(
+                    days=self.config.max_days_ahead):
+                raise WebError(
+                    f"目标日期太远（最多提前 "
+                    f"{self.config.max_days_ahead} 天）")
+            self._validate_movie_date(
+                movie_title, form, date_from, matched_movie)
 
         time_from = str(form.get("time_from", "")).strip()
         time_to = str(form.get("time_to", "")).strip()
@@ -436,6 +491,8 @@ class SubscriptionService:
             "cinema_name": cinema_name, "sources": sources,
             "movie_title": movie_title,
             "date_from": date_from_str, "date_to": date_to_str,
+            "mode": mode, "movie_id": movie_id,
+            "release_date": release.isoformat() if release else "",
             "time_from": time_from, "time_to": time_to,
             "version_keywords": _split_keywords(
                 form.get("version_keywords")),
@@ -614,6 +671,11 @@ class SubscriptionService:
         sub = self.store.get(sub_id)
         if sub is None or sub.status != "active":
             return False
+        if sub.mode == "release_day":
+            # 激活即时查一次定档：已定档且进窗口就落到首日继续查场次
+            self._refresh_release_dates([sub], force=True)
+            if sub.waiting_release:
+                return False
         fetched: dict[str, list[Showtime] | None] = {}
         for src in sub.sources:
             fetched[self._source_key(src)] = self._fetch_source(
@@ -940,6 +1002,10 @@ class SubscriptionService:
         today = self.now().date()
         best = None
         for sub in subs:
+            if sub.waiting_release:
+                # 等定档的订阅不需要勤轮询，定档查询本身有节流
+                best = 1800 if best is None else min(best, 1800)
+                continue
             try:
                 target = datetime.strptime(
                     sub.date_from or sub.date, "%Y-%m-%d").date()
@@ -954,15 +1020,107 @@ class SubscriptionService:
             best = cand if best is None else min(best, cand)
         return best if best is not None else base
 
-    # ---- 合并盯盘一轮 ----
+    # ---- 上映首日：定档跟踪 ----
+    RELEASE_CHECK_SECONDS = 6 * 3600       # 等待定档时最勤查询间隔
+    RELEASE_CHECK_NEAR_SECONDS = 3600      # 已落首日且临近时查改期
+
+    def _refresh_release_dates(self, subs: list[Subscription],
+                               force: bool = False) -> int:
+        """刷新上映首日订阅的定档状态，返回有变化的订阅数。
+
+        按猫眼电影 id（无 id 按片名）合并查询，节流见上；查询失败
+        保持原状态等下一轮。上映日进入可订窗口（max_days_ahead）
+        即把目标日期落到上映首日单日，之后走普通场次监测；改期
+        （提前/延后/撤档）同步修正目标日期，延后出窗口则回到等待。
+        定档时上映日已过（突发上映）落到今天，仍能赶上当天场次。
+        """
+        targets = [s for s in subs if s.mode == "release_day"]
+        if not targets:
+            return 0
+        now = self.now()
+        today = now.date()
+        groups: dict[str, list[Subscription]] = {}
+        for sub in targets:
+            groups.setdefault(sub.movie_id or sub.movie_title,
+                              []).append(sub)
+        changed = 0
+        for key, group in groups.items():
+            near = any(
+                s.date_from and self._parse_date(s.date_from)
+                and (self._parse_date(s.date_from) - today).days <= 14
+                for s in group)
+            interval = (self.RELEASE_CHECK_NEAR_SECONDS if near
+                        else self.RELEASE_CHECK_SECONDS)
+            last = self._release_checked.get(key)
+            if not force and last is not None and \
+                    (now - last).total_seconds() < interval:
+                continue
+            self._release_checked[key] = now
+            title = group[0].movie_title
+            try:
+                results = self._maoyan_search_movies(
+                    title, 20, include_undated=True)
+            except Exception as e:  # noqa: BLE001 - 查不到等下一轮
+                log.warning("上映首日定档查询失败 %r: %s", title, e)
+                continue
+            matched = None
+            for result in results or []:
+                if key and str(result.get("id") or "") == key:
+                    matched = result
+                    break
+            if matched is None:
+                for result in results or []:
+                    if (result.get("name") or "").strip() == title:
+                        matched = result
+                        break
+            if matched is None:
+                log.warning("上映首日定档查询未命中 %r（id=%s），保持原状态",
+                            title, key)
+                continue
+            release = self._parse_date(matched.get("release_date"))
+            for sub in group:
+                if release is None:
+                    new_from = new_to = ""
+                elif release > today + timedelta(
+                        days=self.config.max_days_ahead):
+                    new_from = new_to = ""
+                else:
+                    target = max(release, today)
+                    new_from = new_to = target.isoformat()
+                new_release = release.isoformat() if release else ""
+                if (sub.release_date, sub.date_from, sub.date_to) == \
+                        (new_release, new_from, new_to):
+                    continue
+                self.store.update(
+                    sub.id, release_date=new_release, date=new_from,
+                    date_from=new_from, date_to=new_to,
+                    movie_id=str(matched.get("id") or sub.movie_id))
+                log.info("上映首日定档更新 id=%s 《%s》上映日 %s -> %s，"
+                         "目标日期 %s", sub.id[:8], title,
+                         sub.release_date or "待定档",
+                         new_release or "待定档", new_from or "等待中")
+                sub.release_date = new_release
+                sub.date = sub.date_from = new_from
+                sub.date_to = new_to
+                changed += 1
+        return changed
+
+    # ---- 合并监测一轮 ----
     def check_once(self) -> dict:
         now = self.now()
         cleaned = self.store.cleanup(now, self.config.verify_ttl_hours)
         subs = self.store.active()
         stats = {"active": len(subs), "sources_fetched": 0,
                  "notified": 0, "mail_errors": 0, "source_errors": 0,
+                 "release_waiting": 0, "release_updated": 0,
                  **cleaned}
         if not subs:
+            return stats
+        stats["release_updated"] = self._refresh_release_dates(subs)
+        subs = [s for s in subs if not s.waiting_release]
+        stats["release_waiting"] = stats["active"] - len(subs)
+        if not subs:
+            log.info("web 监测一轮: %s", stats)
             return stats
 
         # 按数据源分组：同一数据源只查一次（日期范围取组内并集）

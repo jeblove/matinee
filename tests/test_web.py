@@ -66,7 +66,7 @@ class FakeProvider:
         return [{"id": 20001, "nm": "金逸影城（示例激光IMAX店）",
                  "addr": "示例区"}]
 
-    def search_movies(self, keyword, city_id):
+    def search_movies(self, keyword, city_id, include_undated=False):
         self.movie_search_calls.append((keyword, city_id))
         if self.movies_error:
             raise RuntimeError("maoyan down")
@@ -1580,3 +1580,123 @@ class AdaptivePollingHorizonTest(AdaptivePollingTest):
         self.assertEqual(self.service.next_poll_interval_seconds(), 120)
         self.service._horizons[(key, sub.movie_title)] = _date(2026, 12, 18)
         self.assertEqual(self.service.next_poll_interval_seconds(), 300)
+
+
+class ReleaseDaySubscriptionTest(unittest.TestCase):
+    """上映首日订阅：待定档等待、定档落首日、改期同步。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+        self.provider = FakeProvider("maoyan", [], movies=[{
+            "id": "42", "name": "示例大片3", "release_date": "",
+            "versions": [], "status_label": "待定档"}])
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _create_and_verify(self, **kw):
+        base = form(movie_title="示例大片3", movie_id="42",
+                    mode="release_day", date="", date_to="")
+        base.update(kw)
+        sub = self.service.create_subscription(base)
+        token = token_from(self.mailer.sent[-1], "verify")
+        self.service.verify(token)
+        return self.service.store.get(sub.id)
+
+    def test_undated_waits_then_converts_and_notifies(self):
+        sub = self._create_and_verify()
+        self.assertEqual(sub.mode, "release_day")
+        self.assertEqual(sub.movie_id, "42")
+        self.assertTrue(sub.waiting_release)
+        self.assertIn("待定档", sub.describe())
+        # 等待中：不查场次、不被过期清理
+        stats = self.service.check_once()
+        self.assertEqual(stats["release_waiting"], 1)
+        self.assertEqual(self.provider.fetch_calls, 0)
+        self.assertEqual(self.service.store.get(sub.id).status, "active")
+        self.assertEqual(self.service.next_poll_interval_seconds(), 1800)
+        # 定档公布（窗口内）且首日已开票：即时检查落首日并通知
+        self.provider.movies = [{
+            "id": "42", "name": "示例大片3",
+            "release_date": "2026-12-31", "versions": ["IMAX 2D"],
+            "status_label": "预售"}]
+        self.provider.showtimes = [show(
+            movie_title="示例大片3",
+            start_time=datetime(2026, 12, 31, 19, 30, tzinfo=TZ))]
+        self.assertTrue(self.service.check_subscription_now(sub.id))
+        done = self.service.store.get(sub.id)
+        self.assertEqual(done.status, "done")
+        self.assertEqual(done.date_from, "2026-12-31")
+        self.assertEqual(done.release_date, "2026-12-31")
+        self.assertIn("上映首日", self.mailer.sent[-1]["subject"])
+
+    def test_far_future_release_waits_with_expected_date(self):
+        self.provider.movies = [{
+            "id": "42", "name": "示例大片3",
+            "release_date": "2027-12-17", "versions": [],
+            "status_label": "待映"}]
+        sub = self._create_and_verify()
+        self.assertTrue(sub.waiting_release)
+        self.assertIn("预计 2027-12-17", sub.describe())
+        stats = self.service.check_once()
+        self.assertEqual(stats["release_waiting"], 1)
+        self.assertEqual(self.provider.fetch_calls, 0)
+
+    def test_release_within_window_lands_on_first_day(self):
+        self.provider.movies = [{
+            "id": "42", "name": "示例大片3",
+            "release_date": "2026-12-31", "versions": ["IMAX 2D"],
+            "status_label": "预售"}]
+        sub = self._create_and_verify()
+        self.assertFalse(sub.waiting_release)
+        self.assertEqual(sub.date_from, "2026-12-31")
+        self.assertEqual(sub.date_to, "2026-12-31")
+        self.assertIn("上映首日 2026-12-31", sub.describe())
+
+    def test_already_released_rejected(self):
+        self.provider.movies = [{
+            "id": "42", "name": "示例大片3",
+            "release_date": "2026-12-01", "versions": ["2D"],
+            "status_label": "热映"}]
+        with self.assertRaises(WebError) as ctx:
+            self.service.create_subscription(form(
+                movie_title="示例大片3", movie_id="42",
+                mode="release_day", date="", date_to=""))
+        self.assertIn("上映首日已过", str(ctx.exception))
+
+    def test_search_down_rejected_for_release_day(self):
+        # 没有猫眼 id 就没法跟踪定档，不能 fail-open
+        self.provider.movies_error = True
+        with self.assertRaises(WebError):
+            self.service.create_subscription(form(
+                movie_title="示例大片3", mode="release_day",
+                date="", date_to=""))
+
+    def test_release_date_change_syncs_target(self):
+        self.provider.movies = [{
+            "id": "42", "name": "示例大片3",
+            "release_date": "2026-12-31", "versions": ["IMAX 2D"],
+            "status_label": "预售"}]
+        sub = self._create_and_verify()
+        self.assertEqual(sub.date_from, "2026-12-31")
+        # 延后一周：目标日期同步修正
+        self.provider.movies[0]["release_date"] = "2027-01-07"
+        self.service._refresh_release_dates([sub], force=True)
+        updated = self.service.store.get(sub.id)
+        self.assertEqual(updated.date_from, "2027-01-07")
+        self.assertEqual(updated.release_date, "2027-01-07")
+        # 撤档：回到等待
+        self.provider.movies[0]["release_date"] = ""
+        self.service._refresh_release_dates([updated], force=True)
+        updated = self.service.store.get(sub.id)
+        self.assertTrue(updated.waiting_release)
+        self.assertEqual(updated.release_date, "")
+
+    def test_page_offers_both_modes(self):
+        page = render_page(self.service.config)
+        self.assertIn("指定日期", page)
+        self.assertIn("上映首日", page)

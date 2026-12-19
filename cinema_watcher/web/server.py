@@ -148,7 +148,8 @@ class _Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/movies":
                 results = self.service.search_movies(
                     query.get("invite_code", ""), query.get("kw", ""),
-                    query.get("city_id", ""))
+                    query.get("city_id", ""),
+                    include_undated=query.get("mode") == "release_day")
                 self._json(200, {"movies": results})
             elif parsed.path == "/api/options":
                 self._json(200, self.service.cinema_options(
@@ -405,7 +406,10 @@ def render_my_page(email: str, subs: list, token: str,
     esc = lambda v: html.escape(str(v or ""))  # noqa: E731
     items = []
     for sub in subs:
-        rows = [("影院", sub.cinema_name), ("日期", sub.date_label)]
+        rows = [("影院", sub.cinema_name),
+                ("订阅方式", "上映首日" if sub.mode == "release_day"
+                 else "指定日期"),
+                ("日期", sub.date_label)]
         if sub.time_from or sub.time_to:
             rows.append(("开场时间",
                          f"{sub.time_from or '00:00'}–"
@@ -509,8 +513,20 @@ def render_edit_page(config: WebConfig, sub, token: str) -> str:
 </fieldset>
 <label>电影名</label>
 <input name="movie_title" required value="{esc(sub.movie_title)}">
-<div class="row"><div><label>开始日期</label>
-<input name="date_from" type="date" required value="{esc(sub.date_from)}"></div>
+<input type="hidden" name="movie_id" value="{esc(sub.movie_id)}">
+<label>订阅方式</label>
+<div class="result">
+<label><input type="radio" name="mode" value="date"
+{" checked" if sub.mode != "release_day" else ""}>
+<span>指定日期<span class="addr">自己选日期范围</span></span></label>
+<label><input type="radio" name="mode" value="release_day"
+{" checked" if sub.mode == "release_day" else ""}>
+<span>上映首日<span class="addr">不用选日期，定档后自动监测上映首日场次</span></span></label>
+</div>
+<div class="row" id="date_row"><div><label>开始日期</label>
+<input name="date_from" id="date_from" type="date"
+{" required" if sub.mode != "release_day" else ""}
+ value="{esc(sub.date_from)}"></div>
 <div><label>结束日期 <span class="opt">可选，空=单日</span></label>
 <input name="date_to" type="date"
  value="{esc(sub.date_to if sub.date_to != sub.date_from else '')}"></div></div>
@@ -542,6 +558,16 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,
   c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
 const syncPreset=()=>{{$('cinema_search').disabled=!!$('preset').value;}};
 $('preset').addEventListener('change',syncPreset);syncPreset();
+const syncMode=()=>{{
+  const releaseDay=
+    document.querySelector('input[name=mode]:checked')?.value
+    ==='release_day';
+  $('date_row').style.display=releaseDay?'none':'';
+  $('date_from').required=!releaseDay;
+}};
+document.querySelectorAll('input[name=mode]').forEach(el=>
+  el.addEventListener('change',syncMode));
+syncMode();
 $('zone').onchange=()=>{{$('zone_custom').style.display=
   $('zone').value==='__custom__'?'block':'none';}};
 $('search').onclick=async()=>{{
@@ -818,8 +844,8 @@ def render_page(config: WebConfig) -> str:
 {_head("Matinee · 影院场次提醒")}</head><body>
 <main class="card">
 <h1>Matinee</h1>
-<p class="sub">影院场次提醒：选择影院、电影与日期，场次开放购票后第一时间邮件通知您。
-一次性订阅，通知后自动结束，无需注册账号。</p>
+<p class="sub">影院场次提醒：选择影院与电影，再选指定日期或上映首日，
+场次开放购票后第一时间邮件通知您。一次性订阅，通知后自动结束，无需注册账号。</p>
 <form id="f">
 <label>邀请码</label>
 <input id="invite" required autocomplete="off" placeholder="向管理员索取">
@@ -851,7 +877,15 @@ def render_page(config: WebConfig) -> str:
  aria-label="清除电影名" hidden>✕</button></div>
 <div class="hint" id="movie_hint"></div>
 <div class="result" id="movies"></div>
-<div class="row"><div><label>开始日期</label>
+<label>订阅方式</label>
+<div class="result" id="mode_pick">
+<label><input type="radio" name="mode" value="date" checked>
+<span>指定日期<span class="addr">自己选日期范围</span></span></label>
+<label><input type="radio" name="mode" value="release_day">
+<span>上映首日<span class="addr">不用选日期，定档后自动监测上映首日场次（不含提前点映）</span></span></label>
+</div>
+<div class="hint" id="mode_hint"></div>
+<div class="row" id="date_row"><div><label>开始日期</label>
 <div class="field"><input id="date" type="date" required>
 <button type="button" class="clear-btn" data-clear="date"
  aria-label="清除开始日期" hidden>✕</button></div></div>
@@ -923,8 +957,30 @@ function syncClearButtons(){{
 const FALLBACK_LANGUAGES=['原版','国语'];
 const fillOptions=(id,values)=>{{document.getElementById(id).innerHTML=
   [...new Set(values)].map(v=>`<option value="${{esc(v)}}">`).join('');}};
-let pickedMovieName='',pickedMovieVersions=[];
+let pickedMovieName='',pickedMovieVersions=[],pickedMovieId='';
 let pickedReleaseDate='',earliestCinemaDate='';
+const currentMode=()=>
+  document.querySelector('input[name=mode]:checked')?.value||'date';
+// 上映首日模式隐藏日期选择（定档后服务端自动落到首日），
+// 电影搜索包含待定档条目；切回指定日期恢复。
+const syncMode=()=>{{
+  const releaseDay=currentMode()==='release_day';
+  $('date_row').style.display=releaseDay?'none':'';
+  $('date').required=!releaseDay;
+  $('mode_hint').textContent=releaseDay
+    ?'上映首日订阅：电影未定档也可以订，定档且进入可订窗口后'
+     +'自动监测上映首日当天的场次，开票即邮件通知。':'';
+  $('movie').placeholder=releaseDay
+    ?'输入片名，从下拉列表里选（含待定档）'
+    :'输入片名，从下拉列表里选（只含热映/即将上映）';
+}};
+document.querySelectorAll('input[name=mode]').forEach(el=>
+  el.addEventListener('change',()=>{{
+    syncMode();
+    // 模式变了，电影候选口径不同，触发一次重新搜索
+    $('movie').dispatchEvent(new Event('input'));
+  }}));
+syncMode();
 // 日期下限：max(今天, min(上映日, 该影院该片最早排片日))。
 // 上映日前不可选，除非该影院已有提前点映排片（earliestCinemaDate
 // 来自 /api/options 的 earliest_date）；未选电影/无上映日时只限今天。
@@ -1082,7 +1138,7 @@ $('movie').addEventListener('input',()=>{{
   clearTimeout(movieTimer);
   const kw=$('movie').value.trim();
   if(kw!==pickedMovieName){{
-    pickedMovieName='';pickedMovieVersions=[];
+    pickedMovieName='';pickedMovieVersions=[];pickedMovieId='';
     pickedReleaseDate='';earliestCinemaDate='';
     applyFallbackOptions();updateDateLimits();
   }}
@@ -1100,7 +1156,8 @@ $('movie').addEventListener('input',()=>{{
       const city=$('city_id').value.trim()||$('city').value;
       const r=await fetch('/api/movies?invite_code='+
         encodeURIComponent($('invite').value.trim())+'&city_id='+
-        encodeURIComponent(city)+'&kw='+encodeURIComponent(kw));
+        encodeURIComponent(city)+'&kw='+encodeURIComponent(kw)+
+        '&mode='+encodeURIComponent(currentMode()));
       const d=await r.json();
       if(seq!==movieSeq)return;
       if(!r.ok)throw new Error(d.error||'电影搜索失败');
@@ -1115,7 +1172,7 @@ $('movie').addEventListener('input',()=>{{
         `<label><input type="radio" name="movie_pick" value="${{i}}">
           <span>${{esc(m.name)}}
           <span class="addr">${{esc(m.status_label||'')}}
-          ${{m.release_date?'· '+esc(m.release_date)+' 上映':''}}
+          ${{m.release_date?'· '+esc(m.release_date)+' 上映':'· 待定档'}}
           ${{(m.versions||[]).length?'· '+esc(m.versions.join(' / ')):''}}
           </span></span></label>`).join('');
       document.querySelectorAll('input[name=movie_pick]').forEach(el=>{{
@@ -1123,6 +1180,7 @@ $('movie').addEventListener('input',()=>{{
           const m=d.movies[Number(el.value)];
           $('movie').value=m.name;
           pickedMovieName=m.name;
+          pickedMovieId=m.id||'';
           pickedMovieVersions=m.versions||[];
           pickedReleaseDate=m.release_date||'';
           earliestCinemaDate='';
@@ -1150,7 +1208,7 @@ document.addEventListener('change',syncClearButtons);
 const clearMovie=()=>{{
   clearTimeout(movieTimer);movieSeq++;
   $('movie').value='';pickedMovieName='';pickedMovieVersions=[];
-  pickedReleaseDate='';earliestCinemaDate='';
+  pickedMovieId='';pickedReleaseDate='';earliestCinemaDate='';
   $('movies').innerHTML='';$('movie_hint').textContent='';
   $('version').value='';$('language').value='';
   fillOptions('version_options',[]);fillOptions('language_options',[]);
@@ -1235,7 +1293,8 @@ $('f').onsubmit=async(e)=>{{
     preset_cinema:$('preset').value,
     cinema_id:picked?picked.value:'',cinema_name:picked?picked.dataset.name:'',
     city_id:$('city_id').value.trim()||$('city').value,
-    movie_title:$('movie').value.trim(),date:$('date').value,
+    movie_title:$('movie').value.trim(),movie_id:pickedMovieId,
+    mode:currentMode(),date:$('date').value,
     date_to:$('date_to').value,
     time_from:$('time_from').value,time_to:$('time_to').value,
     version_keywords:$('version').value.trim(),

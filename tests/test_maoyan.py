@@ -146,6 +146,26 @@ class TestMaoyan(unittest.TestCase):
         self.assertIn("/ajax/search", url)
         self.assertEqual(params, {"kw": "复仇者", "cityId": 20, "stype": -1})
 
+    def test_search_movies_include_undated(self):
+        # 待定档条目 rt 为空：默认过滤，上映首日订阅时保留
+        payload = {"movies": {"list": [
+            {"id": 9, "nm": "示例大片（下）", "rt": "", "ver": "",
+             "showst": 2},
+            {"id": 10, "nm": "示例大片", "rt": "2027-02-06",
+             "ver": "", "showst": 1},
+        ]}}
+        provider = MaoyanProvider(FakeHttp(payload), TZ)
+        self.assertEqual(
+            [m["name"] for m in provider.search_movies("示例大片", 20)],
+            ["示例大片"])
+        movies = provider.search_movies(
+            "示例大片", 20, include_undated=True)
+        self.assertEqual([m["name"] for m in movies],
+                         ["示例大片（下）", "示例大片"])
+        self.assertEqual(movies[0]["release_date"], "")
+        self.assertEqual(movies[0]["status_label"], "待定档")
+        self.assertEqual(movies[1]["status_label"], "待映")
+
     def test_search_movies_empty_payload(self):
         self.assertEqual(
             MaoyanProvider(FakeHttp({}), TZ).search_movies("不存在", 20), [])

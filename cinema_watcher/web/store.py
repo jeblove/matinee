@@ -1,9 +1,14 @@
 """订阅存储：sqlite3 单文件，零依赖。
 
-状态机：pending（待邮箱验证）-> active（盯盘中）-> done（已通知，
+状态机：pending（待邮箱验证）-> active（监测中）-> done（已通知，
 一次性订阅结束）/ cancelled（用户取消）/ expired（过了目标日期）。
 未验证订阅超过 verify_ttl 直接删除。验证/取消 token 只存 sha256
 哈希，原文只出现在发给用户的邮件链接里。
+
+订阅方式 mode：date（指定日期，date_from/date_to 必填）与
+release_day（上映首日：按猫眼 movie_id 等定档，release_date 为
+已知上映日、空=待定档；上映日进入可订窗口前 date_from/date_to
+为空表示等待中，定档后由服务层填成上映首日单日再走普通监测）。
 
 「查询我的订阅」用独立的 query_tokens 表（CREATE TABLE IF NOT
 EXISTS，老库升级自动建表，不用删库）：每行是一次查询链接申请，
@@ -41,10 +46,14 @@ class Subscription:
     cinema_name: str
     sources: list[dict[str, Any]]      # [{provider,label,cinema_id,cinema_name,provider_options}]
     movie_title: str
-    date: str                          # YYYY-MM-DD（目标开场日期=范围开始日，
-    #                                    保留此字段兼容老数据/旧代码）
+    date: str = ""                     # YYYY-MM-DD（目标开场日期=范围开始日，
+    #                                    保留此字段兼容老数据/旧代码；
+    #                                    上映首日等待定档时为空）
     date_from: str = ""                # 日期范围开始（空则同 date）
     date_to: str = ""                  # 日期范围结束（空/同开始=单日）
+    mode: str = "date"                 # date=指定日期 / release_day=上映首日
+    movie_id: str = ""                 # 猫眼电影 id（上映首日按它查定档）
+    release_date: str = ""             # 已知上映日 YYYY-MM-DD，空=待定档
     time_from: str = ""                # HH:MM，可选
     time_to: str = ""                  # HH:MM，可选
     version_keywords: list[str] = field(default_factory=list)
@@ -61,13 +70,25 @@ class Subscription:
     def __post_init__(self):
         if not self.date_from:
             self.date_from = self.date
-        if not self.date_to:
+        if self.date_from and not self.date_to:
             self.date_to = self.date_from
         self.date = self.date_from
 
     @property
+    def waiting_release(self) -> bool:
+        """上映首日订阅尚在等定档/等进入可订窗口（无目标日期）。"""
+        return self.mode == "release_day" and not self.date_from
+
+    @property
     def date_label(self) -> str:
-        """单日显示单日，范围显示「开始 至 结束」。"""
+        """单日显示单日，范围显示「开始 至 结束」；
+        上映首日带方式说明，等待中显示预计上映日或待定档。"""
+        if self.mode == "release_day":
+            if self.date_from:
+                return f"上映首日 {self.date_from}"
+            if self.release_date:
+                return f"上映首日（预计 {self.release_date}）"
+            return "上映首日（待定档）"
         if self.date_to and self.date_to != self.date_from:
             return f"{self.date_from} 至 {self.date_to}"
         return self.date_from
@@ -128,9 +149,12 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     cinema_name TEXT NOT NULL,
     sources_json TEXT NOT NULL,
     movie_title TEXT NOT NULL,
-    date TEXT NOT NULL,
+    date TEXT NOT NULL DEFAULT '',
     date_from TEXT NOT NULL DEFAULT '',
     date_to TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'date',
+    movie_id TEXT NOT NULL DEFAULT '',
+    release_date TEXT NOT NULL DEFAULT '',
     time_from TEXT NOT NULL DEFAULT '',
     time_to TEXT NOT NULL DEFAULT '',
     version_keywords_json TEXT NOT NULL DEFAULT '[]',
@@ -217,11 +241,15 @@ class SubscriptionStore:
         """老库升级：加列 + 回填，不删数据（调用方持有锁）。"""
         cols = {row[1] for row in self._conn.execute(
             "PRAGMA table_info(subscriptions)")}
-        for col in ("date_from", "date_to"):
+        for col in ("date_from", "date_to", "movie_id", "release_date"):
             if col not in cols:
                 self._conn.execute(
                     f"ALTER TABLE subscriptions ADD COLUMN {col} "
                     "TEXT NOT NULL DEFAULT ''")
+        if "mode" not in cols:
+            self._conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN mode "
+                "TEXT NOT NULL DEFAULT 'date'")
         # 多日期范围上线前的订阅都是单日：开始=结束=原 date
         self._conn.execute(
             "UPDATE subscriptions SET date_from=date "
@@ -242,14 +270,15 @@ class SubscriptionStore:
             self._conn.execute(
                 "INSERT INTO subscriptions (id,email,status,cinema_name,"
                 "sources_json,movie_title,date,date_from,date_to,"
-                "time_from,time_to,"
+                "mode,movie_id,release_date,time_from,time_to,"
                 "version_keywords_json,language_keywords_json,seat_zone,"
                 "verify_token_hash,cancel_token_hash,ip,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sub.id, sub.email, sub.status, sub.cinema_name,
                  json.dumps(sub.sources, ensure_ascii=False),
                  sub.movie_title, sub.date_from, sub.date_from,
-                 sub.date_to, sub.time_from, sub.time_to,
+                 sub.date_to, sub.mode, sub.movie_id, sub.release_date,
+                 sub.time_from, sub.time_to,
                  json.dumps(sub.version_keywords, ensure_ascii=False),
                  json.dumps(sub.language_keywords, ensure_ascii=False),
                  sub.seat_zone, hash_token(verify_token),
@@ -265,6 +294,8 @@ class SubscriptionStore:
             movie_title=row["movie_title"], date=row["date"],
             date_from=row["date_from"] or row["date"],
             date_to=row["date_to"] or row["date_from"] or row["date"],
+            mode=row["mode"] or "date", movie_id=row["movie_id"],
+            release_date=row["release_date"],
             time_from=row["time_from"], time_to=row["time_to"],
             version_keywords=json.loads(row["version_keywords_json"]),
             language_keywords=json.loads(row["language_keywords_json"]),
@@ -293,7 +324,8 @@ class SubscriptionStore:
 
     def update(self, sub_id: str, **fields: Any) -> None:
         allowed = {"status", "verified_at", "notified_at",
-                   "notified_summary"}
+                   "notified_summary", "date", "date_from", "date_to",
+                   "mode", "movie_id", "release_date"}
         items = [(k, v) for k, v in fields.items() if k in allowed]
         if not items:
             return
@@ -308,17 +340,21 @@ class SubscriptionStore:
                       date_from: str, date_to: str, time_from: str,
                       time_to: str, version_keywords: list[str],
                       language_keywords: list[str],
-                      seat_zone: str) -> None:
+                      seat_zone: str, mode: str = "date",
+                      movie_id: str = "",
+                      release_date: str = "") -> None:
         """修改订阅内容（状态/邮箱/token 不动）。"""
         with self._lock:
             self._conn.execute(
                 "UPDATE subscriptions SET cinema_name=?,sources_json=?,"
-                "movie_title=?,date=?,date_from=?,date_to=?,"
+                "movie_title=?,date=?,date_from=?,date_to=?,mode=?,"
+                "movie_id=?,release_date=?,"
                 "time_from=?,time_to=?,version_keywords_json=?,"
                 "language_keywords_json=?,seat_zone=? WHERE id=?",
                 (cinema_name,
                  json.dumps(sources, ensure_ascii=False), movie_title,
-                 date_from, date_from, date_to, time_from, time_to,
+                 date_from, date_from, date_to, mode, movie_id,
+                 release_date, time_from, time_to,
                  json.dumps(version_keywords, ensure_ascii=False),
                  json.dumps(language_keywords, ensure_ascii=False),
                  seat_zone, sub_id))
@@ -605,10 +641,12 @@ class SubscriptionStore:
                 "DELETE FROM subscriptions WHERE status='pending' "
                 "AND created_at<?", (pending_deadline,))
             deleted_pending = cur.rowcount
+            # 上映首日等待定档的订阅 date_to 为空，不算过期
             cur = self._conn.execute(
                 "UPDATE subscriptions SET status='expired' "
                 "WHERE status='active' AND "
-                "COALESCE(NULLIF(date_to,''),date)<?", (today,))
+                "COALESCE(NULLIF(date_to,''),NULLIF(date,''))<?",
+                (today,))
             expired_active = cur.rowcount
             # 查询 token 历史行只为限流计数，过期一天后清掉
             self._conn.execute(

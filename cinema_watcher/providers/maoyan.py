@@ -75,11 +75,14 @@ class MaoyanProvider(CinemaProvider):
         return cinemas.get("list") or []
 
     # ---- 电影搜索（供网页订阅版下拉候选与片名校验）----
-    def search_movies(self, keyword: str, city_id: int | str) -> list[dict]:
+    def search_movies(self, keyword: str, city_id: int | str,
+                      include_undated: bool = False) -> list[dict]:
         """搜电影，只保留热映/预售/即将上映的，过滤已下映旧片。
 
         过滤规则：showst>=3（热映/预售）保留；或上映日期在最近 45 天
-        内保留（正在热映的片子 showst 偶有不同）；其余（旧片）丢弃。
+        内保留（正在热映的片子 showst 偶有不同，未来上映日也满足）；
+        其余（旧片）丢弃。include_undated 时额外保留 rt 为空的
+        待定档条目（上映首日订阅用，靠 id 跟踪定档）。
         返回 [{id, name, release_date, versions, status_label}]，
         versions 为 ver 按 "/" 拆分的实际版本列表。
         """
@@ -101,7 +104,8 @@ class MaoyanProvider(CinemaProvider):
                 showst = 0
             recent = release is not None \
                 and release >= today - timedelta(days=45)
-            if showst < 3 and not recent:
+            undated = release is None and include_undated
+            if showst < 3 and not recent and not undated:
                 continue
             versions = []
             for v in str(item.get("ver") or "").split("/"):
@@ -132,7 +136,9 @@ class MaoyanProvider(CinemaProvider):
                             today: date) -> str:
         if showst >= 4:
             return "预售"
-        if release is not None and release > today:
+        if release is None:
+            return "待定档"
+        if release > today:
             return "待映"
         return "热映"
 
