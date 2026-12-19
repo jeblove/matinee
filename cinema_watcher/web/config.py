@@ -126,6 +126,9 @@ class WebConfig:
     admin_token: str = ""                # /admin 管理统计页 token（空=该页 404；
     #                                      也可走环境变量 CINEMA_ADMIN_TOKEN）
     immediate_check_on_verify: bool = True  # 激活后立即查一次（已开售马上通知）
+    # 已验证配对免验证（v0.14.0）：同一邀请码+邮箱验证过一次后，
+    # 有效期内再订免邮箱验证直接生效（每次使用刷新有效期）；0=关闭
+    verified_pair_ttl_days: int = 180
 
     @property
     def mail_sender(self) -> str:
@@ -240,6 +243,8 @@ def load_web_config(path: str | Path) -> WebConfig:
                      or str(raw.get("admin_token", "")).strip()),
         immediate_check_on_verify=bool(
             raw.get("immediate_check_on_verify", True)),
+        verified_pair_ttl_days=int(
+            raw.get("verified_pair_ttl_days", 180)),
     )
     if raw.get("user_agent"):
         cfg.user_agent = str(raw["user_agent"])
@@ -259,6 +264,8 @@ def load_web_config(path: str | Path) -> WebConfig:
                  "max_date_range_days"):
         if getattr(cfg, name) < 1:
             raise WebConfigError(f"{name} 必须 >= 1")
+    if cfg.verified_pair_ttl_days < 0:
+        raise WebConfigError("verified_pair_ttl_days 不能为负数（0=关闭）")
     if cfg.admin_email and "@" not in cfg.admin_email:
         raise WebConfigError("admin_email 格式不正确")
     if cfg.mail_provider not in ("smtp", "resend"):

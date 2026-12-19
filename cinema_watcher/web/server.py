@@ -219,7 +219,10 @@ class _Handler(BaseHTTPRequestHandler):
                     form, ip=self._client_ip())
                 self._json(201, {
                     "ok": True, "id": sub.id,
-                    "message": "订阅已提交，请查收验证邮件并点击链接确认",
+                    "message": ("订阅已生效（该邀请码与邮箱此前已验证，"
+                                "无需再次验证），确认邮件已发送"
+                                if sub.status == "active" else
+                                "订阅已提交，请查收验证邮件并点击链接确认"),
                     "target": sub.describe()})
             elif parsed.path == "/api/query":
                 form = self._read_json()

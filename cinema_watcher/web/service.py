@@ -31,7 +31,8 @@ from ..providers import get_provider
 from ..seat_zone import parse_seat_zone, summarize_zone
 from .config import MAOYAN_CITY_TAOPIAOPIAO, WebConfig
 from .mailer import Mailer, MailError
-from .store import InviteCode, Subscription, SubscriptionStore
+from .store import (InviteCode, Subscription, SubscriptionStore,
+                    hash_token)
 
 log = logging.getLogger(__name__)
 
@@ -534,24 +535,45 @@ class SubscriptionService:
         if invite_kind == "db" and not self.store.try_consume_invite(
                 invite_code, now):
             raise WebError("邀请码不正确", 403)
+        # 已验证配对免验证：同一邀请码+邮箱验证过且在有效期内，
+        # 直接生效（邀请码有效性/验证码/限流上面都已照常校验）
+        invite_hash = hash_token(invite_code)
+        skip_verify = self.store.verified_pair_valid(
+            invite_hash, email, now,
+            self.config.verified_pair_ttl_days)
         sub = Subscription(email=email, date=fields["date_from"],
-                           ip=ip, **fields)
+                           ip=ip, invite_hash=invite_hash,
+                           status="active" if skip_verify else "pending",
+                           verified_at=now.isoformat()
+                           if skip_verify else "",
+                           **fields)
         verify_token = secrets.token_urlsafe(32)
         cancel_token = secrets.token_urlsafe(32)
         self.store.create(sub, verify_token, cancel_token, now)
         try:
-            self.mailer.send(
-                email,
-                f"【Matinee】请确认您的订阅：《{sub.movie_title}》"
-                f"{sub.date_label} · {sub.cinema_name}",
-                self._verify_body(sub, verify_token, cancel_token))
+            if skip_verify:
+                self.mailer.send(
+                    email,
+                    f"【Matinee】订阅已生效：《{sub.movie_title}》"
+                    f"{sub.date_label} · {sub.cinema_name}",
+                    self._activated_body(sub, cancel_token))
+            else:
+                self.mailer.send(
+                    email,
+                    f"【Matinee】请确认您的订阅：《{sub.movie_title}》"
+                    f"{sub.date_label} · {sub.cinema_name}",
+                    self._verify_body(sub, verify_token, cancel_token))
         except MailError as e:
             self.store.delete(sub.id)
             if invite_kind == "db":
                 self.store.release_invite(invite_code)
-            raise WebError(f"验证邮件发送失败，请稍后再试（{e}）", 502) from e
-        log.info("新订阅 pending id=%s email=%s %s",
-                 sub.id[:8], email, sub.describe())
+            raise WebError(f"邮件发送失败，请稍后再试（{e}）", 502) from e
+        if skip_verify:
+            # 每次使用刷新配对有效期；已开售场次立刻通知
+            self.store.remember_verified_pair(invite_hash, email, now)
+            self._spawn_immediate_check(sub.id)
+        log.info("新订阅 %s id=%s email=%s %s",
+                 sub.status, sub.id[:8], email, sub.describe())
         return sub
 
     def _resolve_cinema(self, form: dict) -> tuple[str, list[dict]]:
@@ -641,6 +663,10 @@ class SubscriptionService:
         self.store.update(sub.id, status="active",
                           verified_at=self.now().isoformat())
         sub.status = "active"
+        # 记下已验证配对：同一邀请码+邮箱有效期内再订免验证
+        if self.config.verified_pair_ttl_days > 0:
+            self.store.remember_verified_pair(
+                sub.invite_hash, sub.email, self.now())
         log.info("订阅已激活 id=%s %s", sub.id[:8], sub.describe())
         # 已开售即时反馈：异步立刻查一次，不阻塞激活页面；
         # 检查失败不影响激活，后续轮询照常
@@ -943,6 +969,18 @@ class SubscriptionService:
             "如非您本人订阅，忽略本邮件即可，订阅不会生效。\n\n"
             "Matinee\n")
 
+    def _activated_body(self, sub: Subscription,
+                        cancel_token: str) -> str:
+        base = self.config.public_base_url
+        return (
+            f"您好，您的 Matinee 订阅已生效：\n\n  {sub.describe()}\n\n"
+            "该邀请码与邮箱此前已完成验证，本次订阅无需再次验证，"
+            "我们已开始为您监测场次。场次开放购票后，我们会发送"
+            "通知邮件至此邮箱，订阅随即自动结束（一次性订阅）。\n"
+            f"如需取消订阅，可随时点击：{base}/cancel?token={cancel_token}\n\n"
+            "如非您本人订阅，请点击上方取消链接取消本次订阅。\n\n"
+            "Matinee\n")
+
     def _notify_body(self, sub: Subscription,
                      showtimes: list[Showtime]) -> str:
         lines = [f"您订阅的场次已开放购票：{sub.cinema_name}《{sub.movie_title}》"
@@ -1108,7 +1146,9 @@ class SubscriptionService:
     # ---- 合并监测一轮 ----
     def check_once(self) -> dict:
         now = self.now()
-        cleaned = self.store.cleanup(now, self.config.verify_ttl_hours)
+        cleaned = self.store.cleanup(
+            now, self.config.verify_ttl_hours,
+            self.config.verified_pair_ttl_days)
         subs = self.store.active()
         stats = {"active": len(subs), "sources_fetched": 0,
                  "notified": 0, "mail_errors": 0, "source_errors": 0,

@@ -10,6 +10,11 @@ release_day（上映首日：按猫眼 movie_id 等定档，release_date 为
 已知上映日、空=待定档；上映日进入可订窗口前 date_from/date_to
 为空表示等待中，定档后由服务层填成上映首日单日再走普通监测）。
 
+已验证配对 verified_pairs：同一邀请码（只存哈希）+邮箱完成过
+邮箱验证后记一行，有效期内再订免验证直接生效，每次使用刷新
+last_used_at；订阅行上的 invite_hash 记录提交时用的邀请码，
+供验证成功时写入配对。
+
 「查询我的订阅」用独立的 query_tokens 表（CREATE TABLE IF NOT
 EXISTS，老库升级自动建表，不用删库）：每行是一次查询链接申请，
 同样只存哈希；同邮箱只有最新一行有效（新申请顶掉旧链接），
@@ -60,6 +65,7 @@ class Subscription:
     language_keywords: list[str] = field(default_factory=list)
     seat_zone: str = ""                # 预设名或坐标，空=不限（只携带信息）
     status: str = "pending"
+    invite_hash: str = ""              # 提交所用邀请码的 sha256（不存原文）
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     ip: str = ""
     created_at: str = ""
@@ -162,6 +168,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     seat_zone TEXT NOT NULL DEFAULT '',
     verify_token_hash TEXT NOT NULL DEFAULT '',
     cancel_token_hash TEXT NOT NULL DEFAULT '',
+    invite_hash TEXT NOT NULL DEFAULT '',
     ip TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     verified_at TEXT NOT NULL DEFAULT '',
@@ -210,6 +217,13 @@ CREATE TABLE IF NOT EXISTS invite_codes (
     created_at TEXT NOT NULL,
     last_used_at TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS verified_pairs (
+    invite_hash TEXT NOT NULL,
+    email TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    PRIMARY KEY (invite_hash, email)
+);
 CREATE TABLE IF NOT EXISTS source_health (
     source_key TEXT PRIMARY KEY,
     provider TEXT NOT NULL DEFAULT '',
@@ -241,7 +255,8 @@ class SubscriptionStore:
         """老库升级：加列 + 回填，不删数据（调用方持有锁）。"""
         cols = {row[1] for row in self._conn.execute(
             "PRAGMA table_info(subscriptions)")}
-        for col in ("date_from", "date_to", "movie_id", "release_date"):
+        for col in ("date_from", "date_to", "movie_id", "release_date",
+                    "invite_hash"):
             if col not in cols:
                 self._conn.execute(
                     f"ALTER TABLE subscriptions ADD COLUMN {col} "
@@ -272,8 +287,9 @@ class SubscriptionStore:
                 "sources_json,movie_title,date,date_from,date_to,"
                 "mode,movie_id,release_date,time_from,time_to,"
                 "version_keywords_json,language_keywords_json,seat_zone,"
-                "verify_token_hash,cancel_token_hash,ip,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "verify_token_hash,cancel_token_hash,invite_hash,ip,"
+                "created_at,verified_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sub.id, sub.email, sub.status, sub.cinema_name,
                  json.dumps(sub.sources, ensure_ascii=False),
                  sub.movie_title, sub.date_from, sub.date_from,
@@ -282,7 +298,8 @@ class SubscriptionStore:
                  json.dumps(sub.version_keywords, ensure_ascii=False),
                  json.dumps(sub.language_keywords, ensure_ascii=False),
                  sub.seat_zone, hash_token(verify_token),
-                 hash_token(cancel_token), sub.ip, sub.created_at))
+                 hash_token(cancel_token), sub.invite_hash, sub.ip,
+                 sub.created_at, sub.verified_at))
             self._conn.commit()
         return sub
 
@@ -296,6 +313,7 @@ class SubscriptionStore:
             date_to=row["date_to"] or row["date_from"] or row["date"],
             mode=row["mode"] or "date", movie_id=row["movie_id"],
             release_date=row["release_date"],
+            invite_hash=row["invite_hash"],
             time_from=row["time_from"], time_to=row["time_to"],
             version_keywords=json.loads(row["version_keywords_json"]),
             language_keywords=json.loads(row["language_keywords_json"]),
@@ -630,9 +648,45 @@ class SubscriptionStore:
                 "used_count=MAX(used_count-1, 0) WHERE code=?", (code,))
             self._conn.commit()
 
+    # ---- 已验证配对（邀请码+邮箱免验证）----
+    def remember_verified_pair(self, invite_hash: str, email: str,
+                               now: datetime) -> None:
+        """记录/刷新一对已验证的邀请码+邮箱（邀请码只存哈希）。"""
+        if not invite_hash or not email:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO verified_pairs "
+                "(invite_hash,email,verified_at,last_used_at) "
+                "VALUES (?,?,?,?) ON CONFLICT(invite_hash,email) "
+                "DO UPDATE SET last_used_at=excluded.last_used_at",
+                (invite_hash, email, now.isoformat(), now.isoformat()))
+            self._conn.commit()
+
+    def verified_pair_valid(self, invite_hash: str, email: str,
+                            now: datetime, ttl_days: int) -> bool:
+        """配对是否在有效期内（以 last_used_at 计，每次使用刷新）。"""
+        if not invite_hash or not email or ttl_days <= 0:
+            return False
+        from datetime import timedelta
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_used_at FROM verified_pairs "
+                "WHERE invite_hash=? AND email=?",
+                (invite_hash, email)).fetchone()
+        if row is None:
+            return False
+        try:
+            last = datetime.fromisoformat(row["last_used_at"])
+        except ValueError:
+            return False
+        return now - last <= timedelta(days=ttl_days)
+
     # ---- 过期清理 ----
-    def cleanup(self, now: datetime, verify_ttl_hours: int) -> dict:
-        """删除超时未验证订阅；活跃订阅过了目标日期标 expired。"""
+    def cleanup(self, now: datetime, verify_ttl_hours: int,
+                verified_pair_ttl_days: int = 180) -> dict:
+        """删除超时未验证订阅；活跃订阅过了目标日期标 expired；
+        过期的已验证配对一并清掉。"""
         from datetime import timedelta
         pending_deadline = (now - timedelta(hours=verify_ttl_hours)).isoformat()
         today = now.date().isoformat()
@@ -655,6 +709,11 @@ class SubscriptionStore:
             self._conn.execute(
                 "DELETE FROM captchas WHERE expires_at<?",
                 ((now - timedelta(days=1)).isoformat(),))
+            if verified_pair_ttl_days > 0:
+                self._conn.execute(
+                    "DELETE FROM verified_pairs WHERE last_used_at<?",
+                    ((now - timedelta(
+                        days=verified_pair_ttl_days)).isoformat(),))
             self._conn.commit()
         return {"deleted_pending": deleted_pending,
                 "expired_active": expired_active}

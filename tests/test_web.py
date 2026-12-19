@@ -1700,3 +1700,70 @@ class ReleaseDaySubscriptionTest(unittest.TestCase):
         page = render_page(self.service.config)
         self.assertIn("指定日期", page)
         self.assertIn("上映首日", page)
+
+
+class VerifiedPairTest(unittest.TestCase):
+    """已验证配对免验证：同邀请码+邮箱 180 天内再订直接生效。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mailer = FakeMailer()
+        self.provider = FakeProvider("maoyan", [])
+        self.service = make_service(
+            self.tmp.name, providers={"maoyan": self.provider},
+            mailer=self.mailer)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _create(self, **kw):
+        return self.service.create_subscription(form(**kw))
+
+    def _verify_last(self):
+        token = token_from(self.mailer.sent[-1], "verify")
+        return self.service.verify(token)
+
+    def test_second_subscription_skips_verification(self):
+        first = self._create()
+        self.assertEqual(first.status, "pending")
+        self._verify_last()
+        second = self._create(date="2026-12-22")
+        self.assertEqual(second.status, "active")
+        self.assertTrue(second.verified_at)
+        self.assertIn("订阅已生效", self.mailer.sent[-1]["subject"])
+        self.assertNotIn("/verify?token=", self.mailer.sent[-1]["body"])
+        self.assertIn("/cancel?token=", self.mailer.sent[-1]["body"])
+
+    def test_other_email_still_needs_verification(self):
+        self._create()
+        self._verify_last()
+        other = self._create(email="b@example.com")
+        self.assertEqual(other.status, "pending")
+
+    def test_other_invite_still_needs_verification(self):
+        self.service.config.invite_codes.append("othercode")
+        self._create()
+        self._verify_last()
+        other = self._create(invite_code="othercode",
+                             date="2026-12-22")
+        self.assertEqual(other.status, "pending")
+
+    def test_expired_pair_needs_verification_again(self):
+        self._create()
+        self._verify_last()
+        # 把配对的最近使用时间改到 181 天前
+        store = self.service.store
+        with store._lock:
+            store._conn.execute(
+                "UPDATE verified_pairs SET last_used_at=?",
+                ((NOW - timedelta(days=181)).isoformat(),))
+            store._conn.commit()
+        again = self._create(date="2026-12-22")
+        self.assertEqual(again.status, "pending")
+
+    def test_disabled_by_config(self):
+        self.service.config.verified_pair_ttl_days = 0
+        self._create()
+        self._verify_last()
+        second = self._create(date="2026-12-22")
+        self.assertEqual(second.status, "pending")
