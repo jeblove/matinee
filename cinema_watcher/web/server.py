@@ -531,9 +531,10 @@ def render_edit_page(config: WebConfig, sub, token: str) -> str:
 {" checked" if sub.mode == "release_day" else ""}>
 <span>上映首日<span class="addr">不用选日期，定档后自动监测上映首日场次</span></span></label>
 </div>
-<label id="preview_row"><input type="checkbox" name="include_preview"
- value="1"{" checked" if sub.include_preview else ""}> 含提前点映
-<span class="opt">上映日前两周内有点映场次开票也通知</span></label>
+<label id="preview_row" class="check-row">
+<input type="checkbox" name="include_preview"
+ value="1"{" checked" if sub.include_preview else ""}>
+<span>含提前点映<span class="addr">上映日前两周内有点映场次开票也通知</span></span></label>
 <div class="row" id="date_row"><div><label>开始日期</label>
 <input name="date_from" id="date_from" type="date"
 {" required" if sub.mode != "release_day" else ""}
@@ -574,7 +575,7 @@ const syncMode=()=>{{
     document.querySelector('input[name=mode]:checked')?.value
     ==='release_day';
   $('date_row').style.display=releaseDay?'none':'';
-  $('preview_row').style.display=releaseDay?'':'none';
+  $('preview_row').style.display=releaseDay?'flex':'none';
   $('date_from').required=!releaseDay;
 }};
 document.querySelectorAll('input[name=mode]').forEach(el=>
@@ -744,6 +745,11 @@ margin-top:6px;line-height:1.5}.result{margin-top:10px}
 border:1px solid #2c3a57;border-radius:10px;padding:10px 12px;margin:8px 0;
 cursor:pointer}.result input{width:auto;margin-top:3px}
 .result .addr{display:block;color:#7c8aa5;font-size:12px;margin-top:2px}
+.check-row{display:flex;gap:8px;align-items:flex-start;background:#0f1626;
+border:1px solid #2c3a57;border-radius:10px;padding:10px 12px;
+margin:8px 0;cursor:pointer}
+.check-row input{width:auto;margin-top:3px;flex:none}
+.check-row .addr{display:block;color:#7c8aa5;font-size:12px;margin-top:2px}
 #msg{margin-top:16px;padding:12px;border-radius:10px;font-size:14px;
 display:none;line-height:1.6}#msg.ok{display:block;background:#123524;
 color:#8fe3b0}#msg.err{display:block;background:#3d1620;color:#ff9aa8}
@@ -896,9 +902,9 @@ def render_page(config: WebConfig) -> str:
 <label><input type="radio" name="mode" value="release_day">
 <span>上映首日<span class="addr">不用选日期，定档后自动监测上映首日场次</span></span></label>
 </div>
-<label id="preview_row" style="display:none"><input type="checkbox"
- id="include_preview"> 含提前点映
-<span class="opt">上映日前两周内有点映场次开票也通知</span></label>
+<label id="preview_row" class="check-row" style="display:none">
+<input type="checkbox" id="include_preview">
+<span>含提前点映<span class="addr">上映日前两周内有点映场次开票也通知</span></span></label>
 <div class="hint" id="mode_hint"></div>
 <div class="row" id="date_row"><div><label>开始日期</label>
 <div class="field"><input id="date" type="date" required>
@@ -981,7 +987,7 @@ const currentMode=()=>
 const syncMode=()=>{{
   const releaseDay=currentMode()==='release_day';
   $('date_row').style.display=releaseDay?'none':'';
-  $('preview_row').style.display=releaseDay?'':'none';
+  $('preview_row').style.display=releaseDay?'flex':'none';
   $('date').required=!releaseDay;
   $('mode_hint').textContent=releaseDay
     ?'上映首日订阅：电影未定档也可以订，定档且进入可订窗口后'
