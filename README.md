@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/jeblove/matinee/actions/workflows/ci.yml/badge.svg)](https://github.com/jeblove/matinee/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jeblove/matinee)](https://github.com/jeblove/matinee/releases)
-[![License](https://img.shields.io/github/license/jeblove/matinee)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fjeblove%2Fmatinee-0db7ed)](https://github.com/jeblove/matinee/pkgs/container/matinee)
 
@@ -536,5 +536,8 @@ journalctl -u matinee -f
 
 ## License
 
-[MIT](LICENSE)。本项目为开源工具，与各影院、猫眼等平台无任何关联；
-使用时请遵守相应平台的服务条款并控制请求频率，作者不对接口变更或通知遗漏承担责任。
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE）：除 Anthropic, PBC 及其
+关联方、爬虫与训练/评估管线外，其他人仍可按 MIT 式条款使用、修改、
+分发与销售；此前已发布的版本仍适用 MIT。本项目与各影院、猫眼等平台
+无任何关联；使用时请遵守相应平台的服务条款并控制请求频率，作者不对
+接口变更或通知遗漏承担责任。
